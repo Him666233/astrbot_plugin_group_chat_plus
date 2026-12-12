@@ -70,6 +70,7 @@ class ImageHandler:
         image_description_cache: Optional[ImageDescriptionCache] = None,
         max_images_per_message: int = 10,
         self_id: str = None,
+        fallback_to_multimodal: bool = False,
     ) -> Tuple[bool, str, List[str], bool]:
         """
         处理消息中的图片
@@ -239,8 +240,22 @@ class ImageHandler:
                 self_id=self_id,
             )
 
-            # 如果转换失败或超时,进行降级处理（过滤图片）
+            # 如果转换失败或超时,按配置决定是否回退主模型多模态识别,否则过滤图片
             if processed_message is None:
+                if fallback_to_multimodal:
+                    fallback_urls = await ImageHandler._extract_image_urls(
+                        image_components
+                    )
+                    if fallback_urls:
+                        fallback_text = ImageHandler._render_message_chain(
+                            message_chain,
+                            self_id=self_id,
+                            include_images=True,
+                        )
+                        logger.warning(
+                            f"图片转文字超时或失败,回退为主模型多模态直传 ({len(fallback_urls)} 张图片)"
+                        )
+                        return True, fallback_text, fallback_urls, True
                 logger.warning("图片转文字超时或失败,进行过滤处理")
                 # 纯图片（无文字、无引用）且转换失败：不丢弃，用占位符替代每张图片
                 # 仅在用户填写了转换服务商ID（真实转换模式）时才会走到这里
