@@ -1531,6 +1531,9 @@ class ChatPlus(Star):
         self.image_to_text_timeout = config.get(
             "image_to_text_timeout", 60
         )  # 图片转文字超时时间
+        self.image_to_text_fallback_to_multimodal = config.get(
+            "image_to_text_fallback_to_multimodal", False
+        )  # 图片转文字失败/超时时回退主模型多模态直传
         self.max_images_per_message = max(
             1, min(config.get("max_images_per_message", 10), 50)
         )  # 单条消息最大处理图片数（硬限制1-50）
@@ -6748,6 +6751,7 @@ class ChatPlus(Star):
             self.image_description_cache,  # 🆕 v1.2.0: 传递图片描述缓存
             self.max_images_per_message,  # 单条消息最大处理图片数
             self_id=str(event.get_self_id()),
+            fallback_to_multimodal=self.image_to_text_fallback_to_multimodal,
         )
 
         if not should_continue:

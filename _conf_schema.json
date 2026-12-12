@@ -449,6 +449,12 @@
         "hint": "图片转文字AI调用的超时时间(秒)，超过此时间将放弃转换。建议根据你的AI提供商速度调整，默认60秒",
         "default": 60
     },
+    "image_to_text_fallback_to_multimodal": {
+        "description": "🖼️ 图片转文字失败/超时时回退主模型多模态识别",
+        "type": "bool",
+        "hint": "开启后，当图片转文字AI超时或调用失败（如429/503）时，不再丢弃图片，而是回退提取原图URL直接交给主模型进行多模态识别（请确认默认回复主模型支持视觉输入）。默认关闭以兼容纯文本主模型。",
+        "default": false
+    },
     "max_images_per_message": {
         "description": "🖼️ 单条消息最大处理图片数",
         "type": "int",

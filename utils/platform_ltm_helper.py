@@ -141,9 +141,7 @@ class PlatformLTMHelper:
                 )
 
             # 🔧 优化：记录会话是否曾经存在，用于判断平台是否会处理这条消息
-            session_ever_existed = umo in ltm.session_chats and bool(
-                ltm.session_chats.get(umo)
-            )
+            session_ever_existed = bool(PlatformLTMHelper._get_session_records(ltm, umo))
 
             for retry in range(max_retry_count):
                 # 动态调整等待间隔（前几次更快）
@@ -174,9 +172,7 @@ class PlatformLTMHelper:
                 # 🔧 优化：如果会话从未存在，且已经等待了足够长时间（超过快速检查阶段），
                 # 说明平台 LTM 可能不会处理这条消息，提前退出
                 if not session_ever_existed and retry >= fast_check_count:
-                    current_session_exists = umo in ltm.session_chats and bool(
-                        ltm.session_chats.get(umo)
-                    )
+                    current_session_exists = bool(PlatformLTMHelper._get_session_records(ltm, umo))
                     if not current_session_exists:
                         if DEBUG_MODE:
                             logger.info(
@@ -306,10 +302,7 @@ class PlatformLTMHelper:
             (是否成功, 处理后的文本)
         """
         try:
-            if umo not in ltm.session_chats:
-                return False, None
-
-            session_chats = ltm.session_chats[umo]
+            session_chats = PlatformLTMHelper._get_session_records(ltm, umo)
             if not session_chats:
                 return False, None
 
@@ -551,19 +544,13 @@ class PlatformLTMHelper:
             是否应该等待
         """
         try:
-            if umo not in ltm.session_chats:
-                # 🔧 修复：会话不存在时，可能是平台 LTM 还没处理到，应该等待
+            session_chats = PlatformLTMHelper._get_session_records(ltm, umo)
+            if not session_chats:
+                # 🔧 修复：会话不存在或为空时，可能是平台 LTM 还没处理到，应该等待
                 if DEBUG_MODE:
                     logger.info(
-                        "[PlatformLTM] 会话不存在，平台可能还没处理到，需要等待"
+                        "[PlatformLTM] 会话不存在或为空，平台可能还没处理到，需要等待"
                     )
-                return True
-
-            session_chats = ltm.session_chats[umo]
-            if not session_chats:
-                # 🔧 修复：会话为空时，可能是平台 LTM 还没处理到，应该等待
-                if DEBUG_MODE:
-                    logger.info("[PlatformLTM] 会话为空，平台可能还没处理到，需要等待")
                 return True
 
             # 检查是否是当前发送者的消息
@@ -636,10 +623,7 @@ class PlatformLTMHelper:
             是否处理失败
         """
         try:
-            if umo not in ltm.session_chats:
-                return False
-
-            session_chats = ltm.session_chats[umo]
+            session_chats = PlatformLTMHelper._get_session_records(ltm, umo)
             if not session_chats:
                 return False
 
@@ -696,11 +680,32 @@ class PlatformLTMHelper:
             return False
 
     @staticmethod
+    def _extract_ltm_from_star(star_inst):
+        """兼容 AstrBot 旧版 star.ltm 与 v4.30+ star.group_chat_context。"""
+        ltm = getattr(star_inst, "ltm", None)
+        if ltm is not None:
+            return ltm
+        return getattr(star_inst, "group_chat_context", None)
+
+    @staticmethod
+    def _get_session_records(ltm, umo: str) -> list:
+        """兼容旧版 ltm.session_chats (list) 与 v4.30+ group_chat_context.raw_records (deque)。"""
+        store = getattr(ltm, "session_chats", None)
+        if store is None:
+            store = getattr(ltm, "raw_records", None)
+        if not isinstance(store, dict):
+            return []
+        records = store.get(umo)
+        if not records:
+            return []
+        return records if isinstance(records, list) else list(records)
+
+    @staticmethod
     def _get_platform_ltm(context):
         """
-        获取平台的 LongTermMemory 实例
+        获取平台的 LongTermMemory / GroupChatContext 实例
 
-        通过遍历已注册的 Star 插件来查找平台的 LTM
+        通过遍历已注册的 Star 插件来查找平台的 LTM 或 group_chat_context
         """
         try:
             # 方法1: 通过 context.get_all_stars() 获取所有插件的 Metadata
@@ -708,15 +713,14 @@ class PlatformLTMHelper:
             if hasattr(context, "get_all_stars"):
                 star_metadatas = context.get_all_stars()
                 for star_md in star_metadatas:
-                    # star_cls 是插件的实际实例
                     if star_md.star_cls is not None:
-                        star_inst = star_md.star_cls
-                        if hasattr(star_inst, "ltm") and star_inst.ltm is not None:
+                        ltm_inst = PlatformLTMHelper._extract_ltm_from_star(star_md.star_cls)
+                        if ltm_inst is not None:
                             if DEBUG_MODE:
                                 logger.info(
-                                    f"[PlatformLTM] 从插件 {star_md.name} 找到 LTM 实例"
+                                    f"[PlatformLTM] 从插件 {star_md.name} 找到群聊上下文实例"
                                 )
-                            return star_inst.ltm
+                            return ltm_inst
 
             # 方法2: 尝试直接导入 star_registry（备用方案）
             try:
@@ -724,43 +728,47 @@ class PlatformLTMHelper:
 
                 for star_md in star_registry:
                     if star_md.star_cls is not None:
-                        star_inst = star_md.star_cls
-                        if hasattr(star_inst, "ltm") and star_inst.ltm is not None:
+                        ltm_inst = PlatformLTMHelper._extract_ltm_from_star(star_md.star_cls)
+                        if ltm_inst is not None:
                             if DEBUG_MODE:
                                 logger.info(
-                                    f"[PlatformLTM] 从 star_registry 的插件 {star_md.name} 找到 LTM 实例"
+                                    f"[PlatformLTM] 从 star_registry 的插件 {star_md.name} 找到群聊上下文实例"
                                 )
-                            return star_inst.ltm
+                            return ltm_inst
             except ImportError:
                 pass
 
             # 方法3: 尝试从 context 的 stars 中查找（兼容旧版本）
             if hasattr(context, "stars"):
                 for star in context.stars:
-                    if hasattr(star, "ltm") and star.ltm is not None:
-                        return star.ltm
+                    ltm_inst = PlatformLTMHelper._extract_ltm_from_star(star)
+                    if ltm_inst is not None:
+                        return ltm_inst
 
             # 方法4: 尝试从 star_manager 获取
             if hasattr(context, "star_manager"):
                 star_manager = context.star_manager
                 if hasattr(star_manager, "stars"):
                     for star in star_manager.stars:
-                        if hasattr(star, "ltm") and star.ltm is not None:
-                            return star.ltm
+                        ltm_inst = PlatformLTMHelper._extract_ltm_from_star(star)
+                        if ltm_inst is not None:
+                            return ltm_inst
 
             # 方法5: 尝试从 _stars 属性获取
             if hasattr(context, "_stars"):
                 for star in context._stars:
-                    if hasattr(star, "ltm") and star.ltm is not None:
-                        return star.ltm
+                    ltm_inst = PlatformLTMHelper._extract_ltm_from_star(star)
+                    if ltm_inst is not None:
+                        return ltm_inst
 
             # 方法6: 尝试从 _star_manager 获取
             if hasattr(context, "_star_manager") and context._star_manager:
                 star_manager = context._star_manager
                 if hasattr(star_manager, "star_insts"):
                     for star in star_manager.star_insts:
-                        if hasattr(star, "ltm") and star.ltm is not None:
-                            return star.ltm
+                        ltm_inst = PlatformLTMHelper._extract_ltm_from_star(star)
+                        if ltm_inst is not None:
+                            return ltm_inst
 
             return None
 
@@ -862,7 +870,7 @@ class PlatformLTMHelper:
         try:
             # 使用正则提取内容部分
             # 格式: [xxx/HH:MM:SS]: 内容
-            match = re.match(r"^\[[^\]]+/\d{2}:\d{2}:\d{2}\]:\s*(.*)$", chat_record)
+            match = re.match(r"^\[[^\]]+/\d{2}:\d{2}:\d{2}\]:\s*(.*)$", chat_record, re.DOTALL)
             if match:
                 content = match.group(1).strip()
                 # 将 [Image: xxx] 转换为 [图片内容: xxx] 以保持与插件格式一致
