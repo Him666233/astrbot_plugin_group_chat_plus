@@ -9926,10 +9926,13 @@ class ChatPlus(Star):
 
         merged_image_urls = image_urls or []
         try:
+            # 当前消息自身已带图片（含引用图片）时不再混入待转存缓存中的旧图片，
+            # 避免用户引用新图提问时模型同时看到之前未回复消息的旧图而答非所问
             if (
                 self.enable_image_processing
                 and not self.image_to_text_provider_id
                 and chat_id in self.pending_messages_cache
+                and not merged_image_urls
             ):
                 for _cached in self.pending_messages_cache[chat_id]:
                     if isinstance(_cached, dict):
