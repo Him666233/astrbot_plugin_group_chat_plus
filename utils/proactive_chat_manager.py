@@ -4826,6 +4826,13 @@ class ProactiveChatManager:
                     return
 
                 generated_content = completion_result.completion_text.strip()
+                # 主动对话直接调用 provider 并通过 context.send_message 发送，绕过宿主的结果装饰/表情标签处理；
+                # 兜底移除形如 &&happy&& 的分类标记，避免原始标记外露到群聊/私聊
+                generated_content = re.sub(
+                    r"&&[A-Za-z0-9_\-\u4e00-\u9fff]{1,40}&&", "", generated_content
+                )
+                generated_content = re.sub(r"[ \t]{2,}", " ", generated_content).strip()
+                generated_content = re.sub(r"([，。？！～、；：])\s+", r"\1", generated_content)
                 original_generated_content = generated_content
 
                 timeout_warning = cls._proactive_generation_timeout_warning
