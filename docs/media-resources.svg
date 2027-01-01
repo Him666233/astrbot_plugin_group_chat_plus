@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1260" width="1440" height="1260" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">Chat Plus 资源处理计划</title>
+  <desc id="desc">按一条修改海报的群聊展示有序片段。接收区按号保管原件，AI 工作区由 AI 写说明、选择清理。两区独立隔离，工具可发送获准原件和成果，逐项核对交付。</desc>
+  <defs>
+    <style>text {font-family: "Microsoft YaHei","PingFang SC","Noto Sans CJK SC","Source Han Sans SC",sans-serif}</style>
+    <marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4.5L0 9Z" fill="#426497"/></marker>
+  </defs>
+  <rect x="0" y="0" width="1440" height="1260" rx="0" fill="#f5f8fc" stroke="none" stroke-width="1.5"/>
+  <rect x="0" y="0" width="1440" height="138" rx="0" fill="#102944" stroke="none" stroke-width="1.5"/>
+  <text x="54" y="43" font-size="19" font-weight="700" fill="#8ce0d3">CHAT PLUS     /     M01–M08</text>
+  <text x="54" y="100" font-size="39" font-weight="700" fill="#fff">从一条图文消息到一份新作品</text>
+  <rect x="1059" y="46" width="332" height="51" rx="25" fill="#203e62" stroke="#4a6888" stroke-width="1.5"/>
+  <text x="1225" y="79" font-size="21" font-weight="600" fill="#dfebff" text-anchor="middle">规划中　当前仅保存元信息</text>
+  <rect x="40" y="166" width="1360" height="200" rx="20" fill="#fff" stroke="#d4dfec" stroke-width="1.5"/>
+  <text x="70" y="209" font-size="25" font-weight="700" fill="#142c49">同一条消息，原位保留每份材料</text>
+  <text x="827" y="208" font-size="20" font-weight="400" fill="#3b526e">短号仅供本轮使用，实际资源号随来源保存</text>
+  <text x="72" y="269" font-size="23" font-weight="600" fill="#142c49">把</text>
+  <rect x="121" y="233" width="241" height="54" rx="12" fill="#e8f1ff" stroke="none" stroke-width="1.5"/>
+  <text x="241.5" y="268" font-size="22" font-weight="700" fill="#24539a" text-anchor="middle">R7　海报原图</text>
+  <text x="388" y="269" font-size="22" font-weight="500" fill="#142c49">的时间改成</text>
+  <rect x="532" y="233" width="240" height="54" rx="12" fill="#def4ed" stroke="none" stroke-width="1.5"/>
+  <text x="652" y="268" font-size="22" font-weight="700" fill="#09695c" text-anchor="middle">R8　活动表格</text>
+  <text x="799" y="269" font-size="22" font-weight="500" fill="#142c49">里的时间，字体照</text>
+  <rect x="1010" y="233" width="260" height="54" rx="12" fill="#e8f1ff" stroke="none" stroke-width="1.5"/>
+  <text x="1140" y="268" font-size="22" font-weight="700" fill="#24539a" text-anchor="middle">R9　参考图</text>
+  <text x="70" y="334" font-size="21" font-weight="400" fill="#3b526e">视觉模型可按顺序看图，文本模型可在同一位置读图述。表格按号查看，图述生成后原件仍可取用。</text>
+  <path d="M250 368V401" fill="none" stroke="#426497" stroke-width="2.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="40" y="406" width="420" height="145" rx="18" fill="#e9f1ff" stroke="#c4d6f2" stroke-width="1.5"/>
+  <text x="64" y="451" font-size="18" font-weight="700" fill="#24539a">01</text>
+  <text x="118" y="452" font-size="25" font-weight="700" fill="#142c49">核验后及时接收</text>
+  <text x="64" y="493" font-size="20" font-weight="400" fill="#3b526e">先核验会话、账号、来源和容量</text>
+  <text x="64" y="524" font-size="20" font-weight="400" fill="#3b526e">尽快保存可用版本，不等模型放行</text>
+  <rect x="510" y="406" width="420" height="145" rx="18" fill="#e9f1ff" stroke="#c4d6f2" stroke-width="1.5"/>
+  <text x="534" y="451" font-size="18" font-weight="700" fill="#24539a">02</text>
+  <text x="588" y="452" font-size="25" font-weight="700" fill="#142c49">按号定位，按用途授权</text>
+  <text x="534" y="493" font-size="20" font-weight="400" fill="#3b526e">入站记录关联资源号及原始位置</text>
+  <text x="534" y="524" font-size="20" font-weight="400" fill="#3b526e">读取、复制、外部处理分别授权</text>
+  <rect x="980" y="406" width="420" height="145" rx="18" fill="#e9f1ff" stroke="#c4d6f2" stroke-width="1.5"/>
+  <text x="1004" y="451" font-size="18" font-weight="700" fill="#24539a">03</text>
+  <text x="1058" y="452" font-size="25" font-weight="700" fill="#142c49">按需处理</text>
+  <text x="1004" y="493" font-size="20" font-weight="400" fill="#3b526e">AI 可看原件、复用说明或加工</text>
+  <text x="1004" y="524" font-size="20" font-weight="400" fill="#3b526e">只在授权范围内取用所需材料</text>
+  <path d="M463 479H505" fill="none" stroke="#426497" stroke-width="2.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M933 479H975" fill="none" stroke="#426497" stroke-width="2.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M250 554V594" fill="none" stroke="#426497" stroke-width="2.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M1190 554V594" fill="none" stroke="#426497" stroke-width="2.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="40" y="600" width="602" height="352" rx="21" fill="#e1f4ee" stroke="#b9e0d5" stroke-width="1.5"/>
+  <rect x="798" y="600" width="602" height="352" rx="21" fill="#eee9fa" stroke="#d6cbee" stroke-width="1.5"/>
+  <text x="68" y="649" font-size="29" font-weight="700" fill="#09695c">自动接收区</text>
+  <text x="421" y="646" font-size="20" font-weight="600" fill="#09695c">程序按规则清理</text>
+  <text x="826" y="649" font-size="29" font-weight="700" fill="#644297">AI 工作区</text>
+  <text x="1167" y="646" font-size="20" font-weight="600" fill="#644297">AI 决定整理内容</text>
+  <text x="68" y="697" font-size="21" font-weight="700" fill="#09695c">保存</text>
+  <text x="154" y="697" font-size="20" font-weight="400" fill="#142c49">会话根映射表按号定位文件</text>
+  <text x="154" y="730" font-size="20" font-weight="400" fill="#3b526e">图像、音频、视频、文档、压缩包及其他</text>
+  <text x="68" y="785" font-size="21" font-weight="700" fill="#09695c">过限</text>
+  <text x="154" y="785" font-size="20" font-weight="400" fill="#142c49">按类别优先级，先清同类最老一批</text>
+  <text x="154" y="818" font-size="20" font-weight="400" fill="#3b526e">跳过正在使用的文件，确认删除后更新映射</text>
+  <text x="68" y="872" font-size="21" font-weight="700" fill="#09695c">失效</text>
+  <text x="154" y="872" font-size="20" font-weight="400" fill="#142c49">已清理的附件保留原位状态</text>
+  <text x="154" y="905" font-size="20" font-weight="400" fill="#3b526e">查不到时说明原因，禁止借用其他会话文件</text>
+  <text x="826" y="697" font-size="21" font-weight="700" fill="#644297">位置</text>
+  <text x="912" y="697" font-size="20" font-weight="400" fill="#142c49">本地受限目录，或已配置的独立沙盒</text>
+  <text x="912" y="730" font-size="20" font-weight="400" fill="#3b526e">按会话隔离，后端失联不自动改写本机</text>
+  <text x="826" y="785" font-size="21" font-weight="700" fill="#644297">成果</text>
+  <text x="912" y="785" font-size="20" font-weight="400" fill="#142c49">制作新海报，AI 维护项目说明</text>
+  <text x="912" y="818" font-size="20" font-weight="400" fill="#3b526e">记下原稿、做法、环境、成品版本和待办</text>
+  <text x="826" y="872" font-size="21" font-weight="700" fill="#644297">过限</text>
+  <text x="912" y="872" font-size="20" font-weight="400" fill="#142c49">自然回合限频提醒，强制线先整理</text>
+  <text x="912" y="905" font-size="20" font-weight="400" fill="#3b526e">硬上限暂停扩容，不擅自清空正式作品</text>
+  <text x="720" y="734" font-size="19" font-weight="600" fill="#24539a" text-anchor="middle">允许保留时</text>
+  <path d="M650 757H789" fill="none" stroke="#426497" stroke-width="2.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <text x="720" y="790" font-size="19" font-weight="600" fill="#24539a" text-anchor="middle">复制并核验</text>
+  <path d="M341 954V1013" fill="none" stroke="#426497" stroke-width="2.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M1099 954V1013" fill="none" stroke="#426497" stroke-width="2.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <text x="366" y="993" font-size="20" font-weight="600" fill="#09695c">获准的原件</text>
+  <text x="1123" y="993" font-size="20" font-weight="600" fill="#644297">确认的成果版本</text>
+  <rect x="40" y="1019" width="1360" height="142" rx="20" fill="#112e4b" stroke="none" stroke-width="1.5"/>
+  <text x="72" y="1073" font-size="28" font-weight="700" fill="#fff">统一发送工具</text>
+  <text x="72" y="1119" font-size="20" font-weight="400" fill="#c9def6">由 AI2 明确选择公开内容</text>
+  <text x="428" y="1073" font-size="22" font-weight="600" fill="#ffffff">选定平台中心与实际回复目标，逐项核对权限、文件状态和新消息。</text>
+  <text x="428" y="1119" font-size="21" font-weight="400" fill="#d5e6fa">文字、图片和文件可组合或分段。记录每次真实交付，结果未知时先核对。</text>
+  <text x="60" y="1217" font-size="23" font-weight="700" fill="#142c49">群聊与私聊分别配置</text>
+  <text x="331" y="1216" font-size="21" font-weight="400" fill="#3b526e">接收区和工作区各有配额。第一阶段只接群聊，私聊保持未接入。</text>
+</svg>

@@ -1,3 +1,1 @@
-from .private_chat_main import PrivateChatMain
-
-__all__ = ["PrivateChatMain"]
+"""私聊独立配置、显式历史写入与读取。未挂载事件、模型或发送。"""

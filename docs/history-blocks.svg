@@ -1,0 +1,279 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="2290" viewBox="0 0 1440 2290" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+<title id="title">Chat Plus 消息校验、初筛与历史回看顺序</title>
+<desc id="desc">入站先核实身份和原地址。用户消息沿用仓储编号。群聊按单条串行执行，先复验再评分，放行后补普通旧块和已确认 AI 大块。跨块窗口示例是后续设计。私聊不监听。</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#53758F"/></marker></defs>
+<g font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, Noto Sans SC, DengXian, sans-serif">
+<rect x="0" y="0" width="1440" height="2290" rx="0" fill="#F4F7F9" stroke="none" stroke-width="1"/>
+<rect x="0" y="0" width="1440" height="188" rx="0" fill="#102E48" stroke="none" stroke-width="1"/>
+<text x="66" y="47" font-size="21" font-weight="700" fill="#ACD5F0" text-anchor="start">CHAT PLUS     /     公共历史模块</text>
+<text x="1370" y="47" font-size="21" font-weight="400" fill="#C1DCE9" text-anchor="end">群聊与私聊     ·     2026.12.27</text>
+<text x="64" y="112" font-size="53" font-weight="700" fill="#FFFFFF" text-anchor="start">初筛前怎样核验，放行后回看哪几块？</text>
+<text x="67" y="159" font-size="25" font-weight="400" fill="#DEECF7" text-anchor="start">原块和编号保持不变。基础版逐条排队，跨块窗口示例供后续参考。模型不继承宿主默认对话。</text>
+<g id="current-status">
+  <rect x="60" y="215" width="1320" height="194" rx="18" fill="#E3F5EF" stroke="#B8DED4" stroke-width="1.6"/>
+  <text x="90" y="255" font-size="23" font-weight="700" fill="#08665D">群聊接收</text>
+  <text x="225" y="255" font-size="22" fill="#16344B">解析并核实来源后，入库前生成本事件的独立校验值。缺少回执仍可保留原文。私聊不监听事件。</text>
+  <text x="90" y="298" font-size="23" font-weight="700" fill="#08665D">仓储证据</text>
+  <text x="225" y="298" font-size="22" fill="#16344B">重投缺原记录时停止清理。事务内核对目标行和原块，提交后只接受本次确认的回执。</text>
+  <text x="90" y="341" font-size="23" font-weight="700" fill="#08665D">已有配置</text>
+  <text x="225" y="341" font-size="22" fill="#16344B">普通旧块和已确认 AI 大块各有独立回看数，默认 2，范围 0–20，群私分开设置。</text>
+  <text x="90" y="384" font-size="23" font-weight="700" fill="#1F58AB">基础版</text>
+  <text x="225" y="384" font-size="22" fill="#16344B">指定群单条初筛、按原址恢复与双 AI 已接线。跨消息常驻缓存、主动补查和多候选暂缓。</text>
+</g>
+<g id="block-checks" transform="translate(0 -285)">
+<text x="66" y="757" font-size="27" font-weight="700" fill="#1F58AB" text-anchor="start">01</text>
+<text x="129" y="757" font-size="32" font-weight="700" fill="#16344B" text-anchor="start">按独立目录核对原块和实际消息</text>
+<text x="1370" y="757" font-size="21" font-weight="400" fill="#46637A" text-anchor="end">原容量 10 条，已收至第 6 条。当前块与旧块同样核验。</text>
+<rect x="60" y="786" width="1320" height="545" rx="18" fill="#FFFFFF" stroke="#D3DEE7" stroke-width="1"/>
+<text x="90" y="838" font-size="21" font-weight="700" fill="#46637A" text-anchor="start">原位置</text>
+<text x="327" y="838" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">1</text>
+<text x="384" y="838" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">2</text>
+<text x="441" y="838" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">3</text>
+<text x="498" y="838" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">4</text>
+<text x="555" y="838" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">5</text>
+<text x="612" y="838" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">6</text>
+<text x="669" y="838" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">7</text>
+<text x="726" y="838" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">8</text>
+<text x="783" y="838" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">9</text>
+<text x="840" y="838" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">10</text>
+<text x="927" y="838" font-size="21" font-weight="700" fill="#46637A" text-anchor="start">校验结论与后续处理</text>
+<path d="M90 857L1350 857" fill="none" stroke="#D3DEE7" stroke-width="2"/>
+<text x="90" y="903" font-size="22" font-weight="600" fill="#16344B" text-anchor="start">已收 6 条</text>
+<rect x="303" y="873" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="327" y="903" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">1</text>
+<rect x="360" y="873" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="384" y="903" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">2</text>
+<rect x="417" y="873" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="441" y="903" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">3</text>
+<rect x="474" y="873" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="498" y="903" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">4</text>
+<rect x="531" y="873" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="555" y="903" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">5</text>
+<rect x="588" y="873" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="612" y="903" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">6</text>
+<rect x="645" y="873" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="669" y="903" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="702" y="873" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="726" y="903" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="759" y="873" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="783" y="903" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="816" y="873" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="840" y="903" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<text x="927" y="903" font-size="21" font-weight="400" fill="#16344B" text-anchor="start">第 7–10 条未到达，无须恢复</text>
+<text x="90" y="964" font-size="22" font-weight="600" fill="#16344B" text-anchor="start">少一条</text>
+<rect x="303" y="934" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="327" y="964" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">1</text>
+<rect x="360" y="934" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="384" y="964" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">2</text>
+<rect x="417" y="934" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="441" y="964" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">3</text>
+<rect x="474" y="934" width="48" height="43" rx="6" fill="#FFF0D9" stroke="none" stroke-width="1"/>
+<text x="498" y="964" font-size="21" font-weight="700" fill="#AC391E" text-anchor="middle">缺</text>
+<rect x="531" y="934" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="555" y="964" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">5</text>
+<rect x="588" y="934" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="612" y="964" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">6</text>
+<rect x="645" y="934" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="669" y="964" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="702" y="934" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="726" y="964" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="759" y="934" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="783" y="964" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="816" y="934" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="840" y="964" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<text x="927" y="964" font-size="21" font-weight="400" fill="#955006" text-anchor="start">第 4 条应在，按原地址核对</text>
+<text x="90" y="1025" font-size="22" font-weight="600" fill="#16344B" text-anchor="start">正常裁剪</text>
+<rect x="303" y="995" width="48" height="43" rx="6" fill="#E1E6EE" stroke="none" stroke-width="1"/>
+<text x="327" y="1025" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">清</text>
+<rect x="360" y="995" width="48" height="43" rx="6" fill="#E1E6EE" stroke="none" stroke-width="1"/>
+<text x="384" y="1025" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">清</text>
+<rect x="417" y="995" width="48" height="43" rx="6" fill="#E1E6EE" stroke="none" stroke-width="1"/>
+<text x="441" y="1025" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">清</text>
+<rect x="474" y="995" width="48" height="43" rx="6" fill="#E1E6EE" stroke="none" stroke-width="1"/>
+<text x="498" y="1025" font-size="21" font-weight="700" fill="#46637A" text-anchor="middle">清</text>
+<rect x="531" y="995" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="555" y="1025" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">5</text>
+<rect x="588" y="995" width="48" height="43" rx="6" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="612" y="1025" font-size="21" font-weight="700" fill="#006D5F" text-anchor="middle">6</text>
+<rect x="645" y="995" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="669" y="1025" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="702" y="995" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="726" y="1025" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="759" y="995" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="783" y="1025" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="816" y="995" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="840" y="1025" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<text x="927" y="1025" font-size="21" font-weight="400" fill="#16344B" text-anchor="start">确认本次删 4 条，保留原 5、6</text>
+<text x="90" y="1086" font-size="22" font-weight="600" fill="#16344B" text-anchor="start">块在，正文全空</text>
+<rect x="303" y="1056" width="48" height="43" rx="6" fill="#FFF0D9" stroke="none" stroke-width="1"/>
+<text x="327" y="1086" font-size="21" font-weight="700" fill="#AC391E" text-anchor="middle">缺</text>
+<rect x="360" y="1056" width="48" height="43" rx="6" fill="#FFF0D9" stroke="none" stroke-width="1"/>
+<text x="384" y="1086" font-size="21" font-weight="700" fill="#AC391E" text-anchor="middle">缺</text>
+<rect x="417" y="1056" width="48" height="43" rx="6" fill="#FFF0D9" stroke="none" stroke-width="1"/>
+<text x="441" y="1086" font-size="21" font-weight="700" fill="#AC391E" text-anchor="middle">缺</text>
+<rect x="474" y="1056" width="48" height="43" rx="6" fill="#FFF0D9" stroke="none" stroke-width="1"/>
+<text x="498" y="1086" font-size="21" font-weight="700" fill="#AC391E" text-anchor="middle">缺</text>
+<rect x="531" y="1056" width="48" height="43" rx="6" fill="#FFF0D9" stroke="none" stroke-width="1"/>
+<text x="555" y="1086" font-size="21" font-weight="700" fill="#AC391E" text-anchor="middle">缺</text>
+<rect x="588" y="1056" width="48" height="43" rx="6" fill="#FFF0D9" stroke="none" stroke-width="1"/>
+<text x="612" y="1086" font-size="21" font-weight="700" fill="#AC391E" text-anchor="middle">缺</text>
+<rect x="645" y="1056" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="669" y="1086" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="702" y="1056" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="726" y="1086" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="759" y="1056" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="783" y="1086" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="816" y="1056" width="48" height="43" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="840" y="1086" font-size="21" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<text x="927" y="1086" font-size="21" font-weight="400" fill="#955006" text-anchor="start">应有 6 条，按原块核对一次</text>
+<text x="90" y="1147" font-size="22" font-weight="600" fill="#16344B" text-anchor="start">整块消失</text>
+<rect x="303" y="1117" width="561" height="43" rx="6" stroke="#B36225" stroke-dasharray="7 5" stroke-width="2" fill="#FFFAF2"/>
+<text x="583" y="1147" font-size="21" font-weight="600" fill="#955006" text-anchor="middle">原块引用缺失</text>
+<text x="927" y="1147" font-size="21" font-weight="400" fill="#955006" text-anchor="start">凭独立目录定位，禁止拿别块补</text>
+<text x="90" y="1208" font-size="22" font-weight="600" fill="#16344B">A 块混入 B3</text>
+<rect x="303" y="1178" width="48" height="43" rx="6" fill="#DBF3EB"/>
+<text x="327" y="1208" font-size="20" font-weight="700" fill="#006D5F" text-anchor="middle">A1</text>
+<rect x="360" y="1178" width="48" height="43" rx="6" fill="#DBF3EB"/>
+<text x="384" y="1208" font-size="20" font-weight="700" fill="#006D5F" text-anchor="middle">A2</text>
+<rect x="417" y="1178" width="48" height="43" rx="6" fill="#FFF0D9"/>
+<text x="441" y="1208" font-size="20" font-weight="700" fill="#AC391E" text-anchor="middle">B3</text>
+<rect x="474" y="1178" width="48" height="43" rx="6" fill="#DBF3EB"/>
+<text x="498" y="1208" font-size="20" font-weight="700" fill="#006D5F" text-anchor="middle">A4</text>
+<rect x="531" y="1178" width="48" height="43" rx="6" fill="#DBF3EB"/>
+<text x="555" y="1208" font-size="20" font-weight="700" fill="#006D5F" text-anchor="middle">A5</text>
+<rect x="588" y="1178" width="48" height="43" rx="6" fill="#DBF3EB"/>
+<text x="612" y="1208" font-size="20" font-weight="700" fill="#006D5F" text-anchor="middle">A6</text>
+<rect x="645" y="1178" width="48" height="43" rx="6" fill="#EDF1F5"/>
+<text x="669" y="1208" font-size="20" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="702" y="1178" width="48" height="43" rx="6" fill="#EDF1F5"/>
+<text x="726" y="1208" font-size="20" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="759" y="1178" width="48" height="43" rx="6" fill="#EDF1F5"/>
+<text x="783" y="1208" font-size="20" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<rect x="816" y="1178" width="48" height="43" rx="6" fill="#EDF1F5"/>
+<text x="840" y="1208" font-size="20" font-weight="700" fill="#677A8B" text-anchor="middle">—</text>
+<text x="927" y="1208" font-size="21" fill="#955006">条数相同仍要隔离并核对原地址</text>
+<g transform="translate(0 61)">
+<path d="M90 1182L1350 1182" fill="none" stroke="#D3DEE7" stroke-width="2"/>
+<text x="90" y="1232" font-size="22" font-weight="700" fill="#1F58AB" text-anchor="start">逐条复核</text>
+<text x="213" y="1232" font-size="22" font-weight="400" fill="#46637A" text-anchor="start">会话与账号一致，原块 ID 不变，位置在原容量内，库序号 = 原块起始序号 + 块内位置 − 1。</text>
+</g>
+</g>
+<g id="recovery-plan" transform="translate(0 -224)">
+<text x="66" y="1336" font-size="27" font-weight="700" fill="#1F58AB" text-anchor="start">02</text>
+<text x="129" y="1336" font-size="32" font-weight="700" fill="#16344B" text-anchor="start">首次评分前，核实判断所需的全部消息</text>
+<text x="1370" y="1336" font-size="21" font-weight="400" fill="#46637A" text-anchor="end">限制查库次数与耗时，不改写历史、不重发消息</text>
+<rect x="60" y="1365" width="1320" height="438" rx="18" fill="#FFFFFF" stroke="#D3DEE7" stroke-width="1"/>
+<rect x="91" y="1396" width="304" height="103" rx="10" fill="#E8F0FA" stroke="none" stroke-width="1"/>
+<text x="243" y="1438" font-size="25" font-weight="700" fill="#1F58AB" text-anchor="middle">确定判断范围</text>
+<text x="243" y="1474" font-size="20" font-weight="400" fill="#1F58AB" text-anchor="middle">账号、完整 UMO 与截止点</text>
+<rect x="458" y="1396" width="444" height="103" rx="10" fill="#E8F0FA" stroke="none" stroke-width="1"/>
+<text x="680" y="1438" font-size="25" font-weight="700" fill="#1F58AB" text-anchor="middle">核对本次判断所需消息</text>
+<text x="680" y="1474" font-size="20" font-weight="400" fill="#1F58AB" text-anchor="middle">对照原地址、独立位置凭据和实际内容</text>
+<rect x="964" y="1396" width="383" height="103" rx="10" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="1155.5" y="1438" font-size="25" font-weight="700" fill="#006D5F" text-anchor="middle">核验通过才逐条初筛</text>
+<text x="1155.5" y="1474" font-size="20" font-weight="400" fill="#006D5F" text-anchor="middle">权重、置信度、有效计数和用户状态</text>
+<path d="M395 1448 H450" fill="none" stroke="#53758F" stroke-width="2.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="933" y="1434" font-size="18" font-weight="600" fill="#006D5F" text-anchor="middle">通过</text>
+<path d="M902 1448 H956" fill="none" stroke="#53758F" stroke-width="2.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M680 1499 V1541" fill="none" stroke="#53758F" stroke-width="2.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="699" y="1533" font-size="18" font-weight="600" fill="#955006" text-anchor="start">发现异常</text>
+<rect x="458" y="1549" width="444" height="103" rx="10" fill="#FFF0D9" stroke="none" stroke-width="1"/>
+<text x="680" y="1591" font-size="25" font-weight="700" fill="#955006" text-anchor="middle">核实归属和保留范围</text>
+<text x="680" y="1627" font-size="20" font-weight="400" fill="#955006" text-anchor="middle">已裁剪不恢复，未知地址不猜测</text>
+<rect x="964" y="1549" width="383" height="103" rx="10" fill="#E8F0FA" stroke="none" stroke-width="1"/>
+<text x="1155.5" y="1591" font-size="25" font-weight="700" fill="#1F58AB" text-anchor="middle">按原地址补查并复验</text>
+<text x="1155.5" y="1627" font-size="20" font-weight="400" fill="#1F58AB" text-anchor="middle">单条或原块核对，只恢复可信副本</text>
+<path d="M902 1600 H956" fill="none" stroke="#53758F" stroke-width="2.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M1155 1549 V1506" fill="none" stroke="#53758F" stroke-width="2.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1174" y="1533" font-size="18" font-weight="600" fill="#006D5F" text-anchor="start">复验通过</text>
+<rect x="91" y="1549" width="304" height="103" rx="10" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="243" y="1591" font-size="25" font-weight="700" fill="#46637A" text-anchor="middle">无法核实或复验失败</text>
+<text x="243" y="1627" font-size="20" font-weight="400" fill="#46637A" text-anchor="middle">隔离异常，暂停相关判断</text>
+<path d="M458 1600 H403" fill="none" stroke="#53758F" stroke-width="2.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M90 1681L1350 1681" fill="none" stroke="#D3DEE7" stroke-width="2"/>
+<text x="91" y="1725" font-size="23" font-weight="700" fill="#AC391E" text-anchor="start">恢复时只修复内存，不重复计数或触发动作</text>
+<text x="91" y="1769" font-size="21" font-weight="400" fill="#46637A" text-anchor="start">信息不全时，不给相关消息评分，不更新依赖它们的用户状态。新消息仍可接收并逐条尝试保存。</text>
+</g>
+<g id="block-examples" transform="translate(0 1390)">
+<text x="66" y="253" font-size="27" font-weight="700" fill="#1F58AB" text-anchor="start">03</text>
+<text x="129" y="253" font-size="32" font-weight="700" fill="#16344B" text-anchor="start">本地放行后，给 AI 补充前 N 个旧块</text>
+<text x="1370" y="253" font-size="21" font-weight="400" fill="#46637A" text-anchor="end">按原块起始序号排列，数字仅表示先后顺序</text>
+<rect x="60" y="283" width="1320" height="410" rx="18" fill="#FFFFFF" stroke="#D3DEE7" stroke-width="1"/>
+<rect x="88" y="320" width="198" height="105" rx="10" fill="#F1EAFB" stroke="none" stroke-width="1"/>
+<text x="187" y="364" font-size="28" font-weight="700" fill="#7049A0" text-anchor="middle">第 3 块</text>
+<text x="187" y="401" font-size="21" font-weight="400" fill="#7049A0" text-anchor="middle">按需补查</text>
+<rect x="301" y="320" width="198" height="105" rx="10" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="400" y="364" font-size="28" font-weight="700" fill="#46637A" text-anchor="middle">第 4 块</text>
+<text x="400" y="401" font-size="21" font-weight="400" fill="#46637A" text-anchor="middle">不自动带入</text>
+<rect x="514" y="320" width="198" height="105" rx="10" fill="#E8F0FA" stroke="none" stroke-width="1"/>
+<text x="613" y="364" font-size="28" font-weight="700" fill="#1F58AB" text-anchor="middle">第 5 块</text>
+<text x="613" y="401" font-size="21" font-weight="400" fill="#1F58AB" text-anchor="middle">旧块  1 / 2</text>
+<rect x="727" y="320" width="198" height="105" rx="10" fill="#E8F0FA" stroke="none" stroke-width="1"/>
+<text x="826" y="364" font-size="28" font-weight="700" fill="#1F58AB" text-anchor="middle">第 6 块</text>
+<text x="826" y="401" font-size="21" font-weight="400" fill="#1F58AB" text-anchor="middle">旧块  2 / 2</text>
+<rect x="940" y="320" width="198" height="105" rx="10" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="1039" y="364" font-size="28" font-weight="700" fill="#006D5F" text-anchor="middle">第 7 块</text>
+<text x="1039" y="401" font-size="21" font-weight="400" fill="#006D5F" text-anchor="middle">本轮涉及</text>
+<rect x="1153" y="320" width="198" height="105" rx="10" fill="#DBF3EB" stroke="none" stroke-width="1"/>
+<text x="1252" y="364" font-size="28" font-weight="700" fill="#006D5F" text-anchor="middle">第 8 块</text>
+<text x="1252" y="401" font-size="21" font-weight="400" fill="#006D5F" text-anchor="middle">本轮截止</text>
+<path d="M927 300L927 438" fill="none" stroke="#006D5F" stroke-width="3"/>
+<text x="90" y="473" font-size="23" font-weight="500" fill="#16344B" text-anchor="start">本轮从第 7 块第 8 条到第 8 块第 3 条。第 7、8 块均不占名额，默认取第 5、6 块。缺块不向前凑数。</text>
+<text x="90" y="532" font-size="23" font-weight="700" fill="#16344B" text-anchor="start">第 7 块</text>
+<rect x="192" y="499" width="46" height="46" rx="6" fill="#DDF0F3" stroke="none" stroke-width="1"/>
+<text x="215" y="531" font-size="22" font-weight="700" fill="#226275" text-anchor="middle">1</text>
+<rect x="243" y="499" width="46" height="46" rx="6" fill="#DDF0F3" stroke="none" stroke-width="1"/>
+<text x="266" y="531" font-size="22" font-weight="700" fill="#226275" text-anchor="middle">2</text>
+<rect x="294" y="499" width="46" height="46" rx="6" fill="#DDF0F3" stroke="none" stroke-width="1"/>
+<text x="317" y="531" font-size="22" font-weight="700" fill="#226275" text-anchor="middle">3</text>
+<rect x="345" y="499" width="46" height="46" rx="6" fill="#DDF0F3" stroke="none" stroke-width="1"/>
+<text x="368" y="531" font-size="22" font-weight="700" fill="#226275" text-anchor="middle">4</text>
+<rect x="396" y="499" width="46" height="46" rx="6" fill="#DDF0F3" stroke="none" stroke-width="1"/>
+<text x="419" y="531" font-size="22" font-weight="700" fill="#226275" text-anchor="middle">5</text>
+<rect x="447" y="499" width="46" height="46" rx="6" fill="#DDF0F3" stroke="none" stroke-width="1"/>
+<text x="470" y="531" font-size="22" font-weight="700" fill="#226275" text-anchor="middle">6</text>
+<rect x="498" y="499" width="46" height="46" rx="6" fill="#DDF0F3" stroke="none" stroke-width="1"/>
+<text x="521" y="531" font-size="22" font-weight="700" fill="#226275" text-anchor="middle">7</text>
+<rect x="549" y="499" width="46" height="46" rx="6" fill="#006D5F" stroke="none" stroke-width="1"/>
+<text x="572" y="531" font-size="22" font-weight="700" fill="#FFFFFF" text-anchor="middle">8</text>
+<rect x="600" y="499" width="46" height="46" rx="6" fill="#006D5F" stroke="none" stroke-width="1"/>
+<text x="623" y="531" font-size="22" font-weight="700" fill="#FFFFFF" text-anchor="middle">9</text>
+<rect x="651" y="499" width="46" height="46" rx="6" fill="#006D5F" stroke="none" stroke-width="1"/>
+<text x="674" y="531" font-size="22" font-weight="700" fill="#FFFFFF" text-anchor="middle">10</text>
+<text x="90" y="584" font-size="22" font-weight="400" fill="#46637A" text-anchor="start">1–7 为同块背景，8–10 进入本轮</text>
+<text x="734" y="532" font-size="23" font-weight="700" fill="#16344B" text-anchor="start">第 8 块</text>
+<rect x="836" y="499" width="46" height="46" rx="6" fill="#006D5F" stroke="none" stroke-width="1"/>
+<text x="859" y="531" font-size="22" font-weight="700" fill="#FFFFFF" text-anchor="middle">1</text>
+<rect x="887" y="499" width="46" height="46" rx="6" fill="#006D5F" stroke="none" stroke-width="1"/>
+<text x="910" y="531" font-size="22" font-weight="700" fill="#FFFFFF" text-anchor="middle">2</text>
+<rect x="938" y="499" width="46" height="46" rx="6" fill="#006D5F" stroke="none" stroke-width="1"/>
+<text x="961" y="531" font-size="22" font-weight="700" fill="#FFFFFF" text-anchor="middle">3</text>
+<rect x="989" y="499" width="46" height="46" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="1012" y="531" font-size="22" font-weight="700" fill="#677A8B" text-anchor="middle">4</text>
+<rect x="1040" y="499" width="46" height="46" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="1063" y="531" font-size="22" font-weight="700" fill="#677A8B" text-anchor="middle">5</text>
+<rect x="1091" y="499" width="46" height="46" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="1114" y="531" font-size="22" font-weight="700" fill="#677A8B" text-anchor="middle">6</text>
+<rect x="1142" y="499" width="46" height="46" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="1165" y="531" font-size="22" font-weight="700" fill="#677A8B" text-anchor="middle">7</text>
+<rect x="1193" y="499" width="46" height="46" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="1216" y="531" font-size="22" font-weight="700" fill="#677A8B" text-anchor="middle">8</text>
+<rect x="1244" y="499" width="46" height="46" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="1267" y="531" font-size="22" font-weight="700" fill="#677A8B" text-anchor="middle">9</text>
+<rect x="1295" y="499" width="46" height="46" rx="6" fill="#EDF1F5" stroke="none" stroke-width="1"/>
+<text x="1318" y="531" font-size="22" font-weight="700" fill="#677A8B" text-anchor="middle">10</text>
+<text x="734" y="584" font-size="22" font-weight="400" fill="#46637A" text-anchor="start">1–3 进入本轮，4–10 留给后续</text>
+<path d="M90 609L1350 609" fill="none" stroke="#D3DEE7" stroke-width="2"/>
+<text x="90" y="657" font-size="24" font-weight="700" fill="#1F58AB" text-anchor="start">N = 0</text>
+<text x="184" y="657" font-size="22" font-weight="400" fill="#46637A" text-anchor="start">不自动带入旧块。同块背景保留。AI 公开大块回看独立设置，主动补查工具暂未开放。</text>
+</g>
+<g id="log-modes" transform="translate(0 280)">
+<rect x="60" y="1831" width="1320" height="145" rx="15" fill="#102E48" stroke="none" stroke-width="1"/>
+<text x="91" y="1876" font-size="22" font-weight="700" fill="#91DFD1" text-anchor="start">普通日志</text>
+<text x="226" y="1876" font-size="22" font-weight="400" fill="#FFFFFF" text-anchor="start">配置生效、首次故障、持续汇总、恢复和最终失败。正常收消息不逐条输出。</text>
+<text x="91" y="1919" font-size="22" font-weight="700" fill="#91DFD1" text-anchor="start">详细日志</text>
+<text x="226" y="1919" font-size="22" font-weight="400" fill="#FFFFFF" text-anchor="start">runtime.debug_log 开启后用 INFO 串起匿名回合、位置差异、每次回退和终点。</text>
+<text x="91" y="1955" font-size="19" font-weight="400" fill="#BDD7E8" text-anchor="start">两档均禁用 DEBUG，隐藏正文、校验值、账号、原始会话标识和异常原文。日志失败不改变业务结果。</text>
+</g>
+</g>
+</svg>

@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1550" width="1440" height="1550" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">Chat Plus 群聊被动回复架构与交付顺序</title>
+  <desc id="desc">绿色表示已接线能力。指定群接管后先逐条留档，同一账号和完整会话强制排队。按原地址复验后评分，AI1 可调权，AI2 可查询并提交单条公开文字。仅选中事件进入平台处理和标准交付。普通历史与已确认 AI 大块独立。蓝色表示完整主线目标，包括暂未接入的补查、提示注入、分段和学习。私聊不监听。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4.5L0 9Z" fill="#3565ac"/></marker>
+    <marker id="green" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4.5L0 9Z" fill="#10766b"/></marker>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif }
+      .wire { fill:none; stroke-width:2.8; stroke-linecap:round; stroke-linejoin:round }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="1440" height="1550" rx="0" fill="#f5f8fc" stroke="none" stroke-width="1.6"/>
+  <rect x="0" y="0" width="1440" height="134" rx="0" fill="#102944" stroke="none" stroke-width="1.6"/>
+  <text x="56" y="44" font-size="18" font-weight="700" fill="#8ce0d3">CHAT PLUS     /     2027.01.01</text>
+  <text x="1382" y="42" font-size="18" font-weight="400" fill="#c1dce9" text-anchor="end">2.0.0-beta-1　·　群聊串行回复　·　AstrBot 4.30.5 / 4.30.4</text>
+  <text x="54" y="99" font-size="40" font-weight="700" fill="#ffffff">一轮群聊，怎样决定要不要回？</text>
+  <rect x="948" y="70" width="14" height="14" rx="4" fill="#73deca" stroke="none" stroke-width="1.6"/>
+  <text x="973" y="85" font-size="20" font-weight="600" fill="#eef6ff">已实现</text>
+  <rect x="1126" y="70" width="14" height="14" rx="4" fill="#92beff" stroke="none" stroke-width="1.6"/>
+  <text x="1151" y="85" font-size="20" font-weight="600" fill="#eef6ff">主线计划</text>
+  <rect x="1280" y="70" width="14" height="14" rx="4" fill="#c6ceda" stroke="none" stroke-width="1.6"/>
+  <text x="1305" y="85" font-size="20" font-weight="600" fill="#eef6ff">后续</text>
+  <rect x="40" y="162" width="1360" height="205" rx="22" fill="#e3f5ef" stroke="#b8ded4" stroke-width="1.6"/>
+  <text x="66" y="202" font-size="25" font-weight="700" fill="#08665d">现状　群聊入站</text>
+  <text x="312" y="201" font-size="20" font-weight="400" fill="#08665d">指定群可接管。原事件只在选中后继续传播，默认模型跳过。私聊不监听。</text>
+  <rect x="66" y="227" width="355" height="115" rx="15" fill="#fff" stroke="#b7ded4" stroke-width="1.6"/>
+  <text x="89" y="266" font-size="25" font-weight="700" fill="#08665d">AstrBot 群聊事件</text>
+  <text x="89" y="306" font-size="20" font-weight="400" fill="#34475e">核验来源，复用本次解析</text>
+  <path class="wire" d="M422 284H455V254H493" stroke="#10766b" marker-end="url(#green)"/>
+  <path class="wire" d="M455 284V317H493" stroke="#10766b" marker-end="url(#green)"/>
+  <rect x="497" y="227" width="872" height="53" rx="11" fill="#fff" stroke="#b7ded4" stroke-width="1.6"/>
+  <rect x="497" y="290" width="872" height="53" rx="11" fill="#fff" stroke="#b7ded4" stroke-width="1.6"/>
+  <text x="518" y="261" font-size="22" font-weight="700" fill="#08665d">入站历史</text>
+  <text x="651" y="261" font-size="20" font-weight="400" fill="#34475e">核实来源后在入库前生成接收校验值，逐条尝试保存。附件只留元信息。</text>
+  <text x="518" y="324" font-size="22" font-weight="700" fill="#08665d">回复入口</text>
+  <text x="651" y="324" font-size="20" font-weight="400" fill="#34475e">核实接收依据后按会话排队</text>
+  <rect x="963" y="299" width="383" height="35" rx="8" fill="#daf3eb" stroke="none" stroke-width="1.6"/>
+  <text x="987" y="324" font-size="20" font-weight="700" fill="#08665d">双 AI 决策，最多交付一条文字</text>
+  <g id="common-history">
+    <rect x="40" y="391" width="1360" height="152" rx="22" fill="#e3f5ef" stroke="#b8ded4" stroke-width="1.6"/>
+    <text x="66" y="435" font-size="25" font-weight="700" fill="#08665d">公共模块　群聊与私聊</text>
+    <text x="391" y="434" font-size="20" font-weight="400" fill="#08665d">普通历史使用原块原号，已确认答复另存独立大块。先核实候选再评分，缺证据不猜。</text>
+    <text x="67" y="479" font-size="21" font-weight="700" fill="#08665d">仓储证据</text>
+    <text x="211" y="479" font-size="20" fill="#34475e">重投缺原记录时停止清理。核对本次回执、原块和实际保留范围，支持按原地址只读复核。</text>
+    <text x="67" y="515" font-size="21" font-weight="700" fill="#08665d">默认回看</text>
+    <text x="211" y="515" font-size="20" fill="#34475e">普通旧块与已确认 AI 大块各默认回看 2 个，范围 0–20。群聊与私聊各自配置，普通当前块不计入。</text>
+  </g>
+  <g id="roadmap" transform="translate(0 176)">
+  <rect x="40" y="395" width="1360" height="624" rx="22" fill="#ebf2ff" stroke="#c7d9f6" stroke-width="1.6"/>
+  <text x="66" y="438" font-size="26" font-weight="700" fill="#24539a">完整目标　单会话群聊被动回复</text>
+  <text x="623" y="437" font-size="20" font-weight="400" fill="#24539a">基础版已接通文字。主动补查、注入、分段和学习留待后续。</text>
+  <rect x="68" y="467" width="399" height="130" rx="15" fill="#fff" stroke="#bed2f1" stroke-width="1.6"/>
+  <text x="90" y="507" font-size="18" font-weight="700" fill="#24539a">01</text>
+  <text x="143" y="508" font-size="25" font-weight="700" fill="#142c49">收集并核验消息</text>
+  <text x="90" y="545" font-size="20" font-weight="400" fill="#34475e">核对本次判断依赖的全部消息</text>
+  <text x="90" y="575" font-size="20" font-weight="400" fill="#34475e">必要时按原地址恢复内存并复验</text>
+  <rect x="519" y="467" width="399" height="130" rx="15" fill="#fff" stroke="#bed2f1" stroke-width="1.6"/>
+  <text x="541" y="507" font-size="18" font-weight="700" fill="#24539a">02</text>
+  <text x="594" y="508" font-size="25" font-weight="700" fill="#142c49">核验通过才初筛</text>
+  <text x="541" y="545" font-size="20" font-weight="400" fill="#34475e">逐条计算权重与置信度</text>
+  <text x="541" y="575" font-size="20" font-weight="400" fill="#34475e">更新有效计数和用户状态</text>
+  <rect x="970" y="467" width="399" height="130" rx="15" fill="#fff" stroke="#bed2f1" stroke-width="1.6"/>
+  <text x="992" y="507" font-size="18" font-weight="700" fill="#24539a">03</text>
+  <text x="1045" y="508" font-size="25" font-weight="700" fill="#142c49">放行后交给 AI1 分析</text>
+  <text x="992" y="545" font-size="20" font-weight="400" fill="#34475e">先补前 N 个旧块，优先复用内存</text>
+  <text x="992" y="575" font-size="20" font-weight="400" fill="#34475e">AI1 可按权限补查，提出回复建议</text>
+  <path class="wire" d="M469 532H514" stroke="#3565ac" marker-end="url(#arrow)"/>
+  <path class="wire" d="M920 532H965" stroke="#3565ac" marker-end="url(#arrow)"/>
+  <path class="wire" d="M1170 599V637" stroke="#3565ac" marker-end="url(#arrow)"/>
+  <rect x="970" y="642" width="399" height="130" rx="15" fill="#fff" stroke="#bed2f1" stroke-width="1.6"/>
+  <text x="992" y="682" font-size="18" font-weight="700" fill="#24539a">04</text>
+  <text x="1045" y="683" font-size="25" font-weight="700" fill="#142c49">AI2 决定是否参与</text>
+  <text x="992" y="720" font-size="20" font-weight="400" fill="#34475e">能翻历史、看增量、等待或结束</text>
+  <text x="992" y="750" font-size="20" font-weight="400" fill="#34475e">准备发言时选一个有效的平台事件</text>
+  <rect x="519" y="642" width="399" height="130" rx="15" fill="#fff" stroke="#bed2f1" stroke-width="1.6"/>
+  <text x="541" y="682" font-size="18" font-weight="700" fill="#24539a">05</text>
+  <text x="594" y="683" font-size="25" font-weight="700" fill="#142c49">获取插件参考</text>
+  <text x="541" y="720" font-size="20" font-weight="400" fill="#34475e">用中心事件取得获准的提示和工具</text>
+  <text x="541" y="750" font-size="20" font-weight="400" fill="#34475e">同一来源只处理一次，允许改变主意</text>
+  <rect x="68" y="642" width="399" height="130" rx="15" fill="#fff" stroke="#bed2f1" stroke-width="1.6"/>
+  <text x="90" y="682" font-size="18" font-weight="700" fill="#24539a">06</text>
+  <text x="143" y="683" font-size="25" font-weight="700" fill="#142c49">AI2 工具循环</text>
+  <text x="90" y="720" font-size="20" font-weight="400" fill="#34475e">校验权限，逐段指定公开目标和内容</text>
+  <text x="90" y="750" font-size="20" font-weight="400" fill="#34475e">每次发送前检查新消息与剩余预算</text>
+  <path class="wire" d="M969 707H922" stroke="#3565ac" marker-end="url(#arrow)"/>
+  <path class="wire" d="M517 707H471" stroke="#3565ac" marker-end="url(#arrow)"/>
+  <path class="wire" d="M162 774V812" stroke="#3565ac" marker-end="url(#arrow)"/>
+  <path class="wire" d="M375 815V777" stroke="#3565ac" marker-end="url(#arrow)"/>
+  <text x="191" y="801" font-size="18" font-weight="600" fill="#24539a">发送一段　回填结果</text>
+  <rect x="68" y="817" width="399" height="130" rx="15" fill="#fff" stroke="#bed2f1" stroke-width="1.6"/>
+  <text x="90" y="857" font-size="18" font-weight="700" fill="#24539a">07</text>
+  <text x="143" y="858" font-size="25" font-weight="700" fill="#142c49">AstrBot 交付</text>
+  <text x="90" y="895" font-size="20" font-weight="400" fill="#34475e">仅发送工具获准公开的文字与资源</text>
+  <text x="90" y="925" font-size="20" font-weight="400" fill="#34475e">确认后记入回复历史，关联原消息</text>
+  <rect x="519" y="817" width="399" height="130" rx="15" fill="#fff" stroke="#bed2f1" stroke-width="1.6"/>
+  <text x="541" y="857" font-size="18" font-weight="700" fill="#24539a">08</text>
+  <text x="594" y="858" font-size="25" font-weight="700" fill="#142c49">观察真实回应</text>
+  <text x="541" y="895" font-size="20" font-weight="400" fill="#34475e">核对谁接了哪句话、间隔多久</text>
+  <text x="541" y="925" font-size="20" font-weight="400" fill="#34475e">沉默、收尾、故障和拒绝分开记录</text>
+  <rect x="970" y="817" width="399" height="130" rx="15" fill="#fff" stroke="#bed2f1" stroke-width="1.6"/>
+  <text x="992" y="857" font-size="18" font-weight="700" fill="#24539a">09</text>
+  <text x="1045" y="858" font-size="25" font-weight="700" fill="#142c49">调整下轮初筛</text>
+  <text x="992" y="895" font-size="20" font-weight="400" fill="#34475e">从群内统计到在线逻辑回归</text>
+  <text x="992" y="925" font-size="20" font-weight="400" fill="#34475e">数据充足后再离线比较树模型</text>
+  <path class="wire" d="M469 882H514" stroke="#3565ac" marker-end="url(#arrow)"/>
+  <path class="wire" d="M920 882H965" stroke="#3565ac" marker-end="url(#arrow)"/>
+  <path class="wire" d="M1370 881H1384V619H1180 M1160 619H719V601" stroke="#3565ac" marker-end="url(#arrow)" stroke-dasharray="6 7"/>
+  <text x="68" y="992" font-size="21" font-weight="700" fill="#24539a">贯穿全程</text>
+  <text x="195" y="992" font-size="20" font-weight="400" fill="#24539a">本轮涉及的块不计入回看数　 /　补查另计　 /　按会话授权　 /　逐级回退与两档日志　 /　预算和时限</text>
+  <rect x="40" y="1043" width="1360" height="140" rx="20" fill="#ebf2ff" stroke="#c7d9f6" stroke-width="1.6"/>
+  <text x="67" y="1085" font-size="24" font-weight="700" fill="#24539a">媒体与文件　计划中</text>
+  <text x="391" y="1085" font-size="20" fill="#24539a">接收无需等待模型放行。接收区与 AI 工作区分开计量，群聊与私聊分别配置。</text>
+  <rect x="67" y="1105" width="291" height="55" rx="12" fill="#fff" stroke="#bed2f1"/>
+  <text x="89" y="1140" font-size="21" font-weight="600" fill="#142c49">原位编号，及时保存原件</text>
+  <path class="wire" d="M365 1132H395" stroke="#3565ac" marker-end="url(#arrow)"/>
+  <rect x="402" y="1105" width="285" height="55" rx="12" fill="#fff" stroke="#bed2f1"/>
+  <text x="422" y="1140" font-size="21" font-weight="600" fill="#142c49">按需看图、图述或占位</text>
+  <path class="wire" d="M694 1132H724" stroke="#3565ac" marker-end="url(#arrow)"/>
+  <rect x="731" y="1105" width="305" height="55" rx="12" fill="#fff" stroke="#bed2f1"/>
+  <text x="750" y="1140" font-size="21" font-weight="600" fill="#142c49">按号读取，工作区可选加工</text>
+  <path class="wire" d="M1043 1132H1073" stroke="#3565ac" marker-end="url(#arrow)"/>
+  <rect x="1080" y="1105" width="289" height="55" rx="12" fill="#fff" stroke="#bed2f1"/>
+  <text x="1103" y="1140" font-size="21" font-weight="600" fill="#142c49">工具发送原件或成果</text>
+  <g transform="translate(0 164)">
+  <rect x="40" y="1043" width="1360" height="138" rx="20" fill="#e9eef4" stroke="#d2dce7" stroke-width="1.6"/>
+  <text x="67" y="1084" font-size="24" font-weight="700" fill="#51657c">后续　按需开启</text>
+  <text x="315" y="1084" font-size="20" font-weight="400" fill="#51657c">共享人格与读取权限分开管理，主动任务与被动回复共享行为记录和发送出口。</text>
+  <rect x="67" y="1105" width="242" height="53" rx="12" fill="#ffffff" stroke="#d3dde8" stroke-width="1.6"/>
+  <text x="92" y="1140" font-size="21" font-weight="600" fill="#142c49">可选内外部记忆</text>
+  <rect x="332" y="1105" width="242" height="53" rx="12" fill="#ffffff" stroke="#d3dde8" stroke-width="1.6"/>
+  <text x="357" y="1140" font-size="21" font-weight="600" fill="#142c49">独立私聊流程</text>
+  <rect x="597" y="1105" width="242" height="53" rx="12" fill="#ffffff" stroke="#d3dde8" stroke-width="1.6"/>
+  <text x="622" y="1140" font-size="21" font-weight="600" fill="#142c49">跨会话可见范围</text>
+  <rect x="862" y="1105" width="242" height="53" rx="12" fill="#ffffff" stroke="#d3dde8" stroke-width="1.6"/>
+  <text x="887" y="1140" font-size="21" font-weight="600" fill="#142c49">主动后台任务</text>
+  <rect x="1127" y="1105" width="242" height="53" rx="12" fill="#ffffff" stroke="#d3dde8" stroke-width="1.6"/>
+  <text x="1152" y="1140" font-size="21" font-weight="600" fill="#142c49">Web UI 诊断</text>
+  </g>
+  </g>
+</svg>

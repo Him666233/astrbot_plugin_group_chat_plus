@@ -1,0 +1,18 @@
+"""解析器统一占位文本。"""
+
+UNKNOWN_USER = "未知用户"
+UNKNOWN_NAME = "未知名称"
+UNKNOWN_ID = "未知ID"
+UNKNOWN_GROUP_NAME = "未知环境名称"
+UNKNOWN_GROUP_ID = "未知环境ID"
+UNKNOWN_TIME = "未知时间"
+UNKNOWN_SEGMENT = "[未知消息段]"
+
+IMAGE_UNKNOWN = "[图片: 未知来源]"
+RECORD_UNKNOWN = "[语音: 未知来源]"
+VIDEO_UNKNOWN = "[视频: 未知来源]"
+FILE_UNKNOWN = "[文件: 未知文件]"
+REPLY_UNKNOWN = "[引用 >>> (无法获取引用内容)]\n"
+FORWARD_UNKNOWN = "[转发消息]（无法获取内容）"
+NESTED_FORWARD_UNKNOWN = "[嵌套转发消息]（无法获取内容）"
+POKE_UNKNOWN = "[未验证戳一戳组件: 目标未知]"
