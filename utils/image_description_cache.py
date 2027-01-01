@@ -1,6 +1,6 @@
 """
 图片描述缓存模块
-将图片URL与其AI生成的文字描述进行本地缓存，避免重复调用AI转换同一张图片。
+按图片原始字节的摘要共享描述，避免平台每次生成新临时路径导致重复转写。
 
 核心设计原则：
 1. 查找时逐行读取文件，不一次性加载到内存
@@ -9,18 +9,23 @@
 4. 所有会话共享同一份缓存（不需要会话隔离）
 
 文件格式：JSONL（每行一个JSON对象）
-{"u":"图片URL","d":"文字描述","t":时间戳}
+{"u":"sha256:内容摘要","d":"文字描述","t":时间戳}，兼容旧版的路径键。
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
+import asyncio
+import hashlib
 import json
 import os
 import time
 import tempfile
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Optional
+from weakref import WeakValueDictionary
+
 from astrbot.api import logger
 
 # 详细日志开关
@@ -32,8 +37,8 @@ class ImageDescriptionCache:
     图片描述缓存器
 
     主要功能：
-    1. 根据图片URL查找已缓存的文字描述（逐行扫描，不全量加载）
-    2. 将新的URL-描述对追加到缓存文件
+    1. 根据图片标识查找已缓存的文字描述（逐行扫描，不全量加载）
+    2. 将新的图片标识和描述追加到缓存文件
     3. 超过最大条目限制时自动清理最旧的记录
     4. 提供清空缓存的方法
     """
@@ -53,9 +58,29 @@ class ImageDescriptionCache:
         self._cache_file = self._cache_dir / "descriptions.jsonl"
         self._entry_count: int = 0  # 当前缓存条目计数（内存中维护）
         self._initialized = False
+        # 同图并发时只让一个调用生成描述。无任务持有的锁自动释放。
+        self._image_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._generation = 0
 
         if self._enabled:
             self._init_storage()
+
+    @staticmethod
+    def _is_relative_to(base: Path, target: Path) -> bool:
+        try:
+            target.relative_to(base)
+            return True
+        except ValueError:
+            return False
+
+    @classmethod
+    def _is_path_within_root(cls, root: Path, target: Path) -> bool:
+        try:
+            real_root = Path(root).resolve()
+            real_target = Path(target).resolve()
+        except Exception:
+            return False
+        return cls._is_relative_to(real_root, real_target)
 
     def _init_storage(self):
         """初始化存储目录和计数"""
@@ -99,22 +124,81 @@ class ImageDescriptionCache:
     def entry_count(self) -> int:
         return self._entry_count
 
-    def lookup(self, url: str) -> Optional[str]:
-        """
-        查找URL对应的缓存描述（逐行扫描，找到即停，不全量加载）
+    @staticmethod
+    def _content_key(image_path: str) -> str | None:
+        """只读取平台已解析的文件，不额外下载、解码或修改原图。"""
+        try:
+            path = Path(image_path)
+            if not path.is_file():
+                return None
+            digest = hashlib.sha256()
+            with path.open("rb") as image:
+                before = os.fstat(image.fileno())
+                if not before.st_size:
+                    return None
+                for block in iter(lambda: image.read(256 * 1024), b""):
+                    digest.update(block)
+                after = os.fstat(image.fileno())
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                return None
+            return "sha256:" + digest.hexdigest()
+        except (OSError, ValueError, TypeError, OverflowError):
+            # 暂时不可读时按未命中处理，原有识图流程仍可继续。
+            return None
 
-        Args:
-            url: 图片URL
+    async def get_or_describe(
+        self,
+        image_path: str,
+        describe: Callable[[], Awaitable[str | None]] | None = None,
+    ) -> str | None:
+        """未提供回调时只查缓存。被动收集不等待其他消息的识图请求。"""
+        generation = self._generation
+        key = await asyncio.to_thread(self._content_key, image_path) if self.enabled else None
+        if not key:
+            return await describe() if describe else None
+        if describe is None:
+            return self.lookup(key, legacy_path=image_path)
 
-        Returns:
-            缓存的文字描述，未找到返回None
-        """
+        async with self._image_locks.setdefault(key, asyncio.Lock()):
+            cached = self.lookup(key, legacy_path=image_path)
+            if cached:
+                return cached
+            try:
+                description = await describe()
+            except Exception:
+                # 识图失败时也可复用等待期间平台写入的结果，不能吞掉任务取消。
+                existing = self.lookup(key) if generation == self._generation else None
+                if existing:
+                    return existing
+                raise
+            if generation != self._generation:
+                return description
+            existing = self.lookup(key)
+            if not isinstance(description, str) or not description.strip():
+                return existing
+            if not existing:
+                self.save(key, description)
+            return description
+
+    async def remember_platform_description(self, image_path: str, description: str) -> bool:
+        """平台已有描述时直接写入，无需等待正在进行的模型调用。"""
+        if not self.enabled or not description.strip():
+            return False
+        generation = self._generation
+        key = await asyncio.to_thread(self._content_key, image_path)
+        if not key or generation != self._generation or self.lookup(key):
+            return False
+        return self.save(key, description)
+
+    def lookup(self, url: str, *, legacy_path: str | None = None) -> Optional[str]:
+        """先匹配内容摘要。旧记录只在路径相同且文件没有更新时使用。"""
         if not self.enabled or not url:
             return None
 
         if not self._cache_file.exists():
             return None
 
+        legacy_description = None
         try:
             with open(self._cache_file, "r", encoding="utf-8") as f:
                 for line in f:
@@ -123,33 +207,33 @@ class ImageDescriptionCache:
                         continue
                     try:
                         entry = json.loads(line)
-                        if entry.get("u") == url:
-                            desc = entry.get("d", "")
-                            if desc:
-                                if DEBUG_MODE:
-                                    logger.info(
-                                        f"[图片缓存] 命中缓存: {url[:80]}... -> {desc[:50]}..."
-                                    )
-                                return desc
-                    except (json.JSONDecodeError, KeyError):
+                    except json.JSONDecodeError:
                         continue
+                    if not isinstance(entry, dict):
+                        continue
+                    desc = entry.get("d")
+                    if not isinstance(desc, str) or not desc.strip():
+                        continue
+                    if entry.get("u") == url:
+                        return desc
+                    if legacy_path and entry.get("u") == legacy_path:
+                        try:
+                            # 旧记录只精确到秒。同一秒内文件可能被覆盖，无法确认就重新识图。
+                            if Path(legacy_path).stat().st_mtime < int(entry["t"]):
+                                legacy_description = desc
+                        except (OSError, KeyError, TypeError, ValueError, OverflowError):
+                            continue
         except Exception as e:
             logger.warning(f"[图片缓存] 查找时发生错误: {e}")
+        if legacy_description:
+            # 旧条目保留至正常淘汰。以后同图即使移到别处也能按摘要复用。
+            self.save(url, legacy_description)
+        return legacy_description
 
-        return None
-
-    def save(self, url: str, description: str):
-        """
-        保存URL-描述对到缓存（追加写入，不读取现有内容）
-
-        如果超过最大条目限制，会自动触发清理。
-
-        Args:
-            url: 图片URL
-            description: AI生成的文字描述
-        """
+    def save(self, url: str, description: str) -> bool:
+        """沿用 JSONL 的 u/d/t 字段，新记录的 u 为内容摘要。"""
         if not self.enabled or not url or not description:
-            return
+            return False
 
         try:
             entry = {
@@ -170,9 +254,11 @@ class ImageDescriptionCache:
             # 超过限制时清理
             if self._entry_count > self._max_entries:
                 self._cleanup_oldest()
+            return True
 
         except Exception as e:
             logger.warning(f"[图片缓存] 保存时发生错误: {e}")
+            return False
 
     def _cleanup_oldest(self):
         """
@@ -238,18 +324,44 @@ class ImageDescriptionCache:
             True=成功，False=失败
         """
         try:
+            data_root = self._cache_dir.parent.resolve()
+            success = True
             if self._cache_file.exists():
-                self._cache_file.unlink()
+                if (
+                    self._is_path_within_root(data_root, self._cache_file)
+                    and self._cache_file.is_file()
+                    and not self._cache_file.is_symlink()
+                ):
+                    self._cache_file.unlink()
+                else:
+                    logger.warning(
+                        "[图片缓存] 拒绝清理不安全的缓存路径: %s",
+                        self._cache_file,
+                    )
+                    success = False
             # 兼容清理旧版残留路径 image_description_cache.json
             legacy_path = self._cache_dir.parent / "image_description_cache.json"
             if legacy_path.exists():
-                legacy_path.unlink()
-                logger.info(
-                    "[图片缓存] 已清理旧版缓存文件 image_description_cache.json"
-                )
+                if (
+                    self._is_path_within_root(data_root, legacy_path)
+                    and legacy_path.is_file()
+                    and not legacy_path.is_symlink()
+                ):
+                    legacy_path.unlink()
+                    logger.info(
+                        "[图片缓存] 已清理旧版缓存文件 image_description_cache.json"
+                    )
+                else:
+                    logger.warning(
+                        "[图片缓存] 拒绝清理不安全的旧版缓存路径: %s",
+                        legacy_path,
+                    )
+                    success = False
             self._entry_count = 0
-            logger.info("[图片缓存] 缓存已清空")
-            return True
+            self._generation += 1
+            if success:
+                logger.info("[图片缓存] 缓存已清空")
+            return success
         except Exception as e:
             logger.error(f"[图片缓存] 清空缓存失败: {e}")
             return False

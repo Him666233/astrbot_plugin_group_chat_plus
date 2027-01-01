@@ -45,7 +45,8 @@ const SessionMgr = {
 
     /** 仅刷新列表数据（自动刷新用，不重建头部控件） */
     async _refreshListData() {
-        const res = await Api.sessionList();
+        if (document.visibilityState !== 'visible') return true;
+        const res = await Api.sessionList({ autoRefresh: true });
         if (!res.ok) return;
         const sessionsObj = res.sessions || {};
         this._sessions = Object.entries(sessionsObj).map(([id, meta]) => ({
@@ -56,6 +57,8 @@ const SessionMgr = {
             error: meta.error || false,
             has_file: meta.has_file !== false,
             has_runtime_data: meta.has_runtime_data || false,
+            label: meta.label || id,
+            can_clean: meta.can_clean === true,
         }));
         this._sessions.sort((a, b) => {
             if (a.has_runtime_data !== b.has_runtime_data) return b.has_runtime_data ? 1 : -1;
@@ -68,12 +71,12 @@ const SessionMgr = {
         // 更新清理按钮
         const cleanupWrap = document.getElementById('session-cleanup-wrap');
         if (cleanupWrap) {
-            const ghostCount = this._sessions.filter(s => !s.has_runtime_data && s.has_file).length;
+            const ghostCount = this._sessions.filter(s => s.can_clean).length;
             cleanupWrap.innerHTML = '';
             if (ghostCount > 0) {
                 const cleanupBtn = document.createElement('button');
                 cleanupBtn.className = 'btn btn-sm btn-danger';
-                cleanupBtn.textContent = `清理孤立记录 (${ghostCount})`;
+                cleanupBtn.textContent = `清理空记录 (${ghostCount})`;
                 cleanupBtn.title = '删除没有对应运行时状态的会话文件';
                 cleanupBtn.addEventListener('click', () => this._cleanupGhostSessions());
                 cleanupWrap.appendChild(cleanupBtn);
@@ -105,6 +108,8 @@ const SessionMgr = {
             error: meta.error || false,
             has_file: meta.has_file !== false,
             has_runtime_data: meta.has_runtime_data || false,
+            label: meta.label || id,
+            can_clean: meta.can_clean === true,
         }));
 
         // 排序：有运行时数据的优先，然后按最后活跃时间降序
@@ -149,7 +154,7 @@ const SessionMgr = {
         });
         leftGroup.appendChild(refreshToggle);
 
-        // 清理孤立记录按钮占位
+        // 清理空记录按钮占位
         const cleanupWrap = document.createElement('span');
         cleanupWrap.id = 'session-cleanup-wrap';
         cleanupWrap.style.cssText = 'display:contents;';
@@ -180,16 +185,16 @@ const SessionMgr = {
 
         const storageHint = document.createElement('div');
         storageHint.style.cssText = 'font-size:12px;color:var(--text-secondary);line-height:1.7;';
-        storageHint.innerHTML = '同一批真实会话的两种表示：<strong>聊天记录文件</strong>来自 <code>chat_history/...</code>，<strong>运行时状态</strong>来自当前内存。「重置」按钮仅清除运行时状态（注意力、情绪、概率等），<strong>不会删除聊天记录文件</strong>；重置后插件自动重载使清理生效。「清理孤立记录」仅删除没有对应运行时状态的残留文件。';
+        storageHint.innerHTML = '同一批真实会话的两种表示：<strong>聊天记录文件</strong>来自 <code>chat_history/...</code>，<strong>运行时状态</strong>来自当前内存。「重置」按钮仅清除运行时状态（注意力、情绪、概率等），<strong>不会删除聊天记录文件</strong>；重置后插件自动重载使清理生效。「清理空记录」仅清理没有运行时状态且内容为空的新版记录。旧记录和非空历史会保留。';
         header.appendChild(storageHint);
         container.appendChild(header);
 
         // 清理按钮初始渲染
-        const ghostCount = this._sessions.filter(s => !s.has_runtime_data && s.has_file).length;
+        const ghostCount = this._sessions.filter(s => s.can_clean).length;
         if (ghostCount > 0) {
             const cleanupBtn = document.createElement('button');
             cleanupBtn.className = 'btn btn-sm btn-danger';
-            cleanupBtn.textContent = `清理孤立记录 (${ghostCount})`;
+            cleanupBtn.textContent = `清理空记录 (${ghostCount})`;
             cleanupBtn.title = '删除没有对应运行时状态的会话文件';
             cleanupBtn.addEventListener('click', () => this._cleanupGhostSessions());
             cleanupWrap.appendChild(cleanupBtn);
@@ -230,7 +235,7 @@ const SessionMgr = {
             if (s.last_active) metaParts.push(Utils.formatTime(s.last_active));
 
             info.innerHTML = `
-                <span class="session-card-id">${Utils.escapeHtml(s.id)}</span>
+                <span class="session-card-id">${Utils.escapeHtml(s.label)}</span>
                 <span class="session-card-meta">${metaParts.join(' · ') || '无文件数据'}</span>
                 <div class="session-card-badges">
                     ${s.has_runtime_data ? '<span class="session-badge badge-runtime">运行中</span>' : ''}
@@ -310,6 +315,7 @@ const SessionMgr = {
     /** 刷新详情数据，返回是否成功 */
     async _refreshDetail(sessionId, options = {}) {
         if (this._currentSession !== sessionId) return false;
+        if (options.autoRefresh && document.visibilityState !== 'visible') return true;
 
         try {
             const res = await Api.sessionDetail(sessionId, options);
@@ -345,7 +351,7 @@ const SessionMgr = {
         // 头部
         const header = document.createElement('div');
         header.className = 'detail-header';
-        header.innerHTML = `<h3>${Utils.escapeHtml(sessionId)}</h3>`;
+        header.textContent = this._sessions.find(s => s.id === sessionId)?.label || sessionId;
 
         const headerActions = document.createElement('div');
         headerActions.className = 'detail-header-actions';
@@ -1143,13 +1149,13 @@ const SessionMgr = {
 
     /** 清理孤立会话文件 */
     async _cleanupGhostSessions() {
-        const ghostCount = this._sessions.filter(s => !s.has_runtime_data && s.has_file).length;
+        const ghostCount = this._sessions.filter(s => s.can_clean).length;
         if (ghostCount === 0) {
             Utils.toast('没有需要清理的孤立会话记录', 'info');
             return;
         }
         const ok = await Utils.confirm(
-            `确认清理 ${ghostCount} 个孤立会话的文件记录？\n\n这些会话没有对应的运行时状态，可能是旧版留下的残留文件。\n清理后无法恢复，请确认是否继续。`
+            `确认清理 ${ghostCount} 个孤立会话的文件记录？\n\n仅删除没有运行时状态且为空的新版记录。旧记录和非空历史会保留。\n清理后无法恢复，请确认是否继续。`
         );
         if (!ok) return;
         const res = await Api.sessionCleanGhosts();

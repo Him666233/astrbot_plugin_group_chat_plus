@@ -242,11 +242,20 @@ const Utils = {
     /** 创建轮询器 */
     createPoller(fn, intervalMs = 5000) {
         let timer = null;
+        let inFlight = false;
+        const run = () => {
+            if (inFlight) return;
+            inFlight = true;
+            Promise.resolve()
+                .then(fn)
+                .catch((error) => console.error('Poller task failed:', error))
+                .finally(() => { inFlight = false; });
+        };
         return {
             start() {
                 if (timer) return;
-                fn();
-                timer = setInterval(fn, intervalMs);
+                run();
+                timer = setInterval(run, intervalMs);
             },
             stop() {
                 if (timer) { clearInterval(timer); timer = null; }

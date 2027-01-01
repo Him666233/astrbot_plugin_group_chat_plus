@@ -11,7 +11,7 @@ v1.1.0 更新：
 - 硬性限制在所有调整的最末尾应用
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 import time
@@ -19,7 +19,7 @@ import asyncio
 import copy
 from datetime import datetime
 from typing import Dict, Any, Optional, TYPE_CHECKING
-from astrbot.api.all import *
+from ..compat_api.astrbot_api.astrbot_api_main import logger
 from ._session_guard import guard_session
 
 if TYPE_CHECKING:

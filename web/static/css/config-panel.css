@@ -73,6 +73,12 @@
     outline-offset: 2px;
 }
 
+/* tooltip 可见时提升层级，确保不被下方 .btn（z-index:10）等元素遮挡 */
+.config-field-tag:hover,
+.config-field-tag:focus-within {
+    z-index: 15;
+}
+
 .config-field-tag-label {
     display: inline-block;
     max-width: 100%;

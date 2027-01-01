@@ -6,7 +6,9 @@
 const TechTree = {
     _config: {},
     _schema: {},
+    _readonly: new Set(),
     _modified: {},
+    _saving: false,
     _floaters: {},
     _activeStepId: null,
     _viewLevel: 0,
@@ -93,10 +95,10 @@ const TechTree = {
         console.log('_loadConfig() 开始');
         try {
             const res = await Api.getConfig();
-            console.log('Api.getConfig() 响应:', res);
             if (res.ok) {
                 this._config = res.config || {};
                 this._schema = res.schema || {};
+                this._readonly = new Set(res.readonly_keys || []);
                 console.log('配置加载成功，配置键数量:', Object.keys(this._config).length);
                 console.log('模式键数量:', Object.keys(this._schema).length);
             } else {
@@ -116,6 +118,7 @@ const TechTree = {
     },
 
     setVal(key, val) {
+        if (this._readonly.has(key) || !Object.prototype.hasOwnProperty.call(this._schema, key)) return;
         this._modified[key] = val;
         this._updateSaveButton();
         this._updateAllStatuses();
@@ -124,19 +127,34 @@ const TechTree = {
     hasChanges() { return Object.keys(this._modified).length > 0; },
 
     async save() {
-        if (!this.hasChanges()) return;
-        const res = await Api.reloadPlugin(this._modified);
-        if (res.ok) {
-            this._config = { ...this._config, ...this._modified };
-            this._modified = {};
+        if (this._saving || !this.hasChanges()) return;
+        // 控件每次修改列表都传入新副本。只清除本次请求确实保存的值。
+        const pending = { ...this._modified };
+        this._saving = true;
+        this._updateSaveButton();
+        try {
+            const res = await Api.reloadPlugin(pending);
+            if (!res.ok) {
+                Utils.toast(res.msg || '保存失败，修改已保留', 'error');
+                return;
+            }
+            Object.assign(this._config, pending);
+            for (const [key, value] of Object.entries(pending)) {
+                if (this._modified[key] === value) delete this._modified[key];
+            }
+            Utils.toast(this.hasChanges()
+                ? '配置已保存，新修改仍待保存'
+                : '配置已保存，插件正在重载', 'success');
+        } catch {
+            Utils.toast('未能确认保存结果，修改已保留', 'error');
+        } finally {
+            this._saving = false;
             this._updateSaveButton();
-            Utils.toast('配置已保存，插件重启成功', 'success');
-        } else {
-            Utils.toast(res.msg || '保存失败', 'error');
         }
     },
 
     async reload() {
+        if (this._saving) return;
         const ok = await Utils.confirm('确认重启插件？未保存的修改将丢失。');
         if (!ok) return;
         const res = await Api.reloadPlugin(null);
@@ -156,7 +174,10 @@ const TechTree = {
 
     _updateSaveButton() {
         const btn = document.getElementById('btn-save-config');
-        if (btn) btn.classList.toggle('hidden', !this.hasChanges());
+        if (btn) {
+            btn.disabled = this._saving;
+            btn.classList.toggle('hidden', !this.hasChanges());
+        }
     },
 
     // ==================== DOM scaffolding ====================
@@ -1982,19 +2003,41 @@ const TechTree = {
         return results;
     },
 
-    _highlightMatch(text, query) {
-        if (!query || !text) return text;
-        const tokens = query.trim().toLowerCase().split(/\s+/).filter(t => t.length > 0);
-        let result = text;
-        for (const token of tokens) {
-            const idx = result.toLowerCase().indexOf(token);
-            if (idx !== -1) {
-                const matched = result.substring(idx, idx + token.length);
-                result = result.substring(0, idx) +
-                    '<span class="flow-search-highlight">' + matched + '</span>' +
-                    result.substring(idx + token.length);
-            }
+    _escapeHtml(text) {
+        if (typeof Utils !== 'undefined' && typeof Utils.escapeHtml === 'function') {
+            return Utils.escapeHtml(String(text || ''));
         }
+        return String(text || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    },
+
+    _highlightMatch(text, query) {
+        if (!query || !text) return this._escapeHtml(text);
+        const raw = String(text);
+        const lower = raw.toLowerCase();
+        const tokens = query.trim().toLowerCase().split(/\s+/).filter(t => t.length > 0);
+        const ranges = [];
+        for (const token of tokens) {
+            const idx = lower.indexOf(token);
+            if (idx === -1) continue;
+            const end = idx + token.length;
+            if (ranges.some(([s, e]) => idx < e && end > s)) continue;
+            ranges.push([idx, end]);
+        }
+        if (!ranges.length) return this._escapeHtml(raw);
+        ranges.sort((a, b) => a[0] - b[0]);
+        let result = '';
+        let cursor = 0;
+        for (const [start, end] of ranges) {
+            result += this._escapeHtml(raw.slice(cursor, start));
+            result += '<span class="flow-search-highlight">' + this._escapeHtml(raw.slice(start, end)) + '</span>';
+            cursor = end;
+        }
+        result += this._escapeHtml(raw.slice(cursor));
         return result;
     },
 
@@ -2026,7 +2069,7 @@ const TechTree = {
 
             const nameRow = document.createElement('div');
             nameRow.className = 'flow-search-item-name';
-            nameRow.innerHTML = `${r.icon} ${this._highlightMatch(r.name, query)}`;
+            nameRow.innerHTML = `${this._escapeHtml(r.icon)} ${this._highlightMatch(r.name, query)}`;
             item.appendChild(nameRow);
 
             const pathRow = document.createElement('div');
@@ -2269,33 +2312,7 @@ const TechTree = {
     _bindGlobalEvents() {
         console.log('_bindGlobalEvents() 开始');
         const btnSave = document.getElementById('btn-save-config');
-        console.log('btnSave元素:', btnSave);
-        if (btnSave) {
-            // 检查按钮样式
-            console.log('btnSave样式检查:');
-            console.log('- display:', window.getComputedStyle(btnSave).display);
-            console.log('- visibility:', window.getComputedStyle(btnSave).visibility);
-            console.log('- opacity:', window.getComputedStyle(btnSave).opacity);
-            console.log('- pointer-events:', window.getComputedStyle(btnSave).pointerEvents);
-            console.log('- cursor:', window.getComputedStyle(btnSave).cursor);
-            console.log('- disabled属性:', btnSave.disabled);
-            console.log('- hidden类:', btnSave.classList.contains('hidden'));
-            
-            btnSave.addEventListener('click', () => {
-                console.log('保存按钮被点击');
-                this.save();
-            });
-            
-            // 添加点击测试
-            btnSave.addEventListener('mousedown', (e) => {
-                console.log('保存按钮mousedown事件', e);
-            });
-            btnSave.addEventListener('mouseup', (e) => {
-                console.log('保存按钮mouseup事件', e);
-            });
-        } else {
-            console.warn('未找到btn-save-config按钮');
-        }
+        if (btnSave) btnSave.onclick = () => this.save();
 
         const btnReload = document.getElementById('btn-reload');
         console.log('btnReload元素:', btnReload);

@@ -30,17 +30,15 @@ v1.2.1 更新：
 
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 import logging
 import re
 from typing import Any
-from astrbot.api.all import *
 from astrbot.api.message_components import Plain, At, AtAll, Image, Reply
 from astrbot.core.message.components import Forward
-
-from .reply_chain_utils import resolve_reply_content
+from .media_chain import format_reply, media_view
 
 # 尝试导入非文本媒体组件（不同 AstrBot 版本路径可能不同）
 try:
@@ -52,6 +50,11 @@ except ImportError:
         Video = None
         Record = None
         File = None
+
+try:
+    from astrbot.core.message.components import Poke
+except ImportError:
+    Poke = None
 
 logger = logging.getLogger(__name__)
 AstrMessageEvent = Any
@@ -130,13 +133,14 @@ class MessageCleaner:
         # - [ 或 【 → 后续标签开始，停止不误伤
         r"\s*\[系统提示\][^\n]*?(?=[:：]\s+|\[|\【)\s*",
         # 🆕 旧格式兼容：精确匹配旧版系统提示词文本（用于清理历史中的旧格式消息）
-        r"\n+\s*\[系统提示\]注意,现在有人在直接@你并且给你发送了这条消息，@你的那个人是.*",
-        r"\n+\s*\[系统提示\]注意，现在有人在直接@你并且给你发送了这条消息，@你的那个人是.*",
-        r"\n+\s*\[系统提示\]注意，你刚刚发现这条消息里面包含和你有关的信息，这条消息的发送者是.*",
-        r"\n+\s*\[系统提示\]注意，你看到了这条消息，发送这条消息的人是.*",
-        r"\n+\s*\[戳一戳提示\]有人在戳你，戳你的人是.*",
-        r"\n+\s*\[戳一戳提示\]这是一个戳一戳消息，但不是戳你的，是.*在戳.*",
-        r"\n+\s*\[戳过对方提示\]你刚刚戳过这条消息的发送者.*",
+        r"\n+\s*\[系统提示\]注意,现在有人在直接@你并且给你发送了这条消息，@你的那个人是[^\n]*",
+        r"\n+\s*\[系统提示\]注意，现在有人在直接@你并且给你发送了这条消息，@你的那个人是[^\n]*",
+        r"\n+\s*\[系统提示\]注意，你刚刚发现这条消息里面包含和你有关的信息，这条消息的发送者是[^\n]*",
+        r"\n+\s*\[系统提示\]注意，你看到了这条消息，发送这条消息的人是[^\n]*",
+        r"\n+\s*\[戳一戳提示\]有人在戳你，戳你的人是[^\n]*",
+        r"\n+\s*\[戳一戳提示\]这是一个戳一戳消息，但不是戳你的，是[^\n]*在戳[^\n]*",
+        r"\n+\s*\[戳过对方提示\]你刚刚戳过这条消息的发送者[^\n]*",
+        r"\s*\[戳过对方提示\][^\n]*?(?=[:：]\s+|\[|\【)\s*",
         # 🆕 单独无信息@消息时嵌入的多行提示词（有缓存摘要版和无缓存版）
         # 注意：必须在通用单行[系统提示]规则之前，否则头部被先删掉导致多行规则失效
         r"\[系统提示\][^\n]+单独@了你，没有附带任何文字内容。\n以下是@你之前[\s\S]*?用你自己的方式回应就好。",
@@ -212,6 +216,7 @@ class MessageCleaner:
         r"--- 以下是你收到这条消息后，同一用户或其他用户紧接着又发的消息 ---[\s\S]*?--- 以上为紧接着的追加消息 ---",
         r"这些追加消息帮助你理解完整对话背景。追加消息的发送者可能与当前对话对象不同，注意根据名字和ID区分。",
         r"\[系统信息-Smart并发追加消息\][\s\S]*?(?=\n\n|$)",
+        r"\[系统提示-Smart并发决策\][\s\S]*?(?=\n\n|$)",
         r"\[系统提示-Smart并发\][\s\S]*?(?=\n\n|$)",  # Smart批次回复提示增强
         # ── 第三方插件补充信息清理 ──
         r"\[第三方插件补充信息\][\s\S]*?\[第三方插件补充信息结束\]",  # 整块（同时覆盖新旧格式的外层包装）
@@ -241,6 +246,23 @@ class MessageCleaner:
         r"当前这个人单独@了你，但没有附带其他内容。[\s\S]*?不要死盯上一段对话。",  # 兼容旧版空@异人/中性强化
         r"空@AI强化始终默认生效，不提供单独配置项",  # 兼容旧版展示文案兜底
         r"\[系统提示-工具提醒开始\][\s\S]*?\[系统提示-工具提醒结束\]",  # 工具提醒整块
+        # ── 一次性系统提示词清理（on_llm_request 注入到 system_prompt，不应保存到历史） ──
+        r"\[系统-Skills开始\][\s\S]*?\[系统-Skills结束\]",  # Skills 提示词整块
+        r"\[系统-Skills开始\]",  # Skills 开始标记（孤儿兜底）
+        r"\[系统-Skills结束\]",  # Skills 结束标记（孤儿兜底）
+        r"\[系统-工具调用指引开始\][\s\S]*?\[系统-工具调用指引结束\]",  # 工具调用指引整块
+        r"\[系统-工具调用指引开始\]",  # 工具调用指引开始标记（孤儿兜底）
+        r"\[系统-工具调用指引结束\]",  # 工具调用指引结束标记（孤儿兜底）
+        r"\[系统-情绪提示开始\][\s\S]*?\[系统-情绪提示结束\]",  # 情绪提示整块
+        r"\[系统-情绪提示开始\]",  # 情绪提示开始标记（孤儿兜底）
+        r"\[系统-情绪提示结束\]",  # 情绪提示结束标记（孤儿兜底）
+        # 身份提示清理（精确匹配行级格式，避免多删/少删）
+        # 注意：身份块中「当前环境中你的身份: xxx」为可选行，用 (?:...)? 兼容有无两种情况
+        r"\[系统信息-自身身份\]\n当前环境中你使用的账号名称: [^\n]*\n当前环境中你使用的账号ID: [^\n]*\n(?:当前环境中你的身份: [^\n]*\n)?——[^\n]*\n?",
+        r"\[系统信息-当前环境\]\n当前聊天环境的名称: [^\n]*\n当前聊天环境的ID: [^\n]*\n——[^\n]*\n?",
+        # 泛用块级兜底（格式变更时也能命中）
+        r"\[系统信息-自身身份\][\s\S]*?(?=\n\n|$)",
+        r"\[系统信息-当前环境\][\s\S]*?(?=\n\n|$)",
     ]
 
     @staticmethod
@@ -441,7 +463,7 @@ class MessageCleaner:
             r"\[\s*Poke\s*:\s*poke\s*\]", "", text, flags=re.IGNORECASE
         )
 
-        return filtered_text.strip()
+        return filtered_text
 
     @staticmethod
     def is_only_poke_marker(text: str) -> bool:
@@ -465,7 +487,7 @@ class MessageCleaner:
 
     @staticmethod
     def extract_raw_message_from_event(
-        event: AstrMessageEvent, self_id: str = None
+        event: AstrMessageEvent, self_id: str = None, *, direct_captions=None
     ) -> str:
         """
         从事件中提取纯净的原始消息（不含任何系统添加的内容）
@@ -483,7 +505,15 @@ class MessageCleaner:
             # 方法1: 从消息链中提取（最可靠）
             if hasattr(event, "message_obj") and hasattr(event.message_obj, "message"):
                 raw_parts = []
-                for component in event.message_obj.message:
+                chain = event.message_obj.message
+                if direct_captions is not None:
+                    # 平台只为直发图片生成描述，引用与转发图不消耗直发图的序号。
+                    captions = iter(direct_captions)
+                    chain = [
+                        Plain(text=f"[图片内容: {next(captions)}]") if isinstance(comp, Image)
+                        else comp for comp in chain
+                    ]
+                for component in media_view(chain, self_id):
                     if isinstance(component, Plain):
                         # 纯文本组件
                         # 🔧 修复：防御性检查text是否为None，避免某些平台/情况下text为None导致消息丢失
@@ -508,24 +538,53 @@ class MessageCleaner:
                     elif isinstance(component, Forward):
                         # 转发消息组件：如果未被提前解析（如转发解析功能关闭），使用占位标记
                         raw_parts.append("[转发消息]")
+                    elif Poke is not None and isinstance(component, Poke):
+                        raw_parts.append("[ComponentType.Poke]")
                     elif Video is not None and isinstance(component, Video):
-                        # 视频组件，保留视频标记
-                        raw_parts.append("[视频]")
+                        # 视频组件，尝试保留路径/URL等原始信息
+                        vid_ref = (
+                            getattr(component, "file", None)
+                            or getattr(component, "path", None)
+                            or getattr(component, "url", None)
+                        )
+                        if vid_ref and str(vid_ref).strip():
+                            raw_parts.append(f"[视频: {str(vid_ref).strip()}]")
+                        else:
+                            raw_parts.append("[视频]")
                     elif Record is not None and isinstance(component, Record):
-                        # 语音/音频组件，保留语音标记
-                        raw_parts.append("[语音]")
+                        # 语音/音频组件，尝试保留路径/URL等原始信息
+                        rec_ref = (
+                            getattr(component, "url", None)
+                            or getattr(component, "file", None)
+                            or getattr(component, "path", None)
+                        )
+                        if rec_ref and str(rec_ref).strip():
+                            raw_parts.append(f"[语音: {str(rec_ref).strip()}]")
+                        else:
+                            raw_parts.append("[语音]")
                     elif File is not None and isinstance(component, File):
-                        # 文件组件，保留文件名信息
+                        # 文件组件，保留文件名+路径信息
                         file_name = getattr(component, "name", "") or ""
-                        if file_name:
+                        file_ref = (
+                            getattr(component, "file_", None)
+                            or getattr(component, "url", None)
+                            or getattr(component, "file", None)
+                        )
+                        if file_name and file_ref and str(file_ref).strip():
+                            raw_parts.append(
+                                f"[文件: {file_name}, {str(file_ref).strip()}]"
+                            )
+                        elif file_name:
                             raw_parts.append(f"[文件: {file_name}]")
+                        elif file_ref and str(file_ref).strip():
+                            raw_parts.append(f"[文件: {str(file_ref).strip()}]")
                         else:
                             raw_parts.append("[文件]")
 
                 if raw_parts:
-                    raw_message = "".join(raw_parts).strip()
+                    raw_message = "".join(raw_parts)
                     # 只有当提取到非空消息时才返回
-                    if raw_message:
+                    if raw_message != "":
                         if DEBUG_MODE:
                             logger.info(
                                 f"[消息清理] 从消息链提取原始消息: {raw_message[:100]}..."
@@ -588,99 +647,13 @@ class MessageCleaner:
             # 发生错误时返回空字符串
             return ""
 
+    # 🔧 Reply 组件 chain 提取的最大递归深度
+    _REPLY_CHAIN_EXTRACT_MAX_DEPTH: int = 5
+
     @staticmethod
     def _format_reply_component(reply_component, self_id: str = None) -> str:
-        """
-        格式化引用消息组件为文本表示
-
-        Args:
-            reply_component: Reply组件
-            self_id: 机器人自身的用户ID，用于标记引用消息发送者是否为AI自己
-
-        Returns:
-            格式化后的引用消息文本
-        """
-        try:
-            # 尝试提取引用的消息内容
-            # Reply组件包含：sender_id, sender_nickname, message_str等字段
-
-            # 🆕 获取发送者ID和昵称（根据AstrBot的Reply组件定义）
-            sender_id = None
-            sender_nickname = None
-
-            if hasattr(reply_component, "sender_id"):
-                sender_id = reply_component.sender_id
-
-            if hasattr(reply_component, "sender_nickname"):
-                sender_nickname = reply_component.sender_nickname
-            # 兼容旧字段名
-            elif hasattr(reply_component, "sender_name"):
-                sender_nickname = reply_component.sender_name
-            elif hasattr(reply_component, "sender"):
-                if hasattr(reply_component.sender, "nickname"):
-                    sender_nickname = reply_component.sender.nickname
-
-            # 尝试获取消息内容
-            message_content = None
-            if hasattr(reply_component, "message_str"):
-                message_content = reply_component.message_str
-            elif hasattr(reply_component, "message"):
-                message_content = reply_component.message
-
-            # 🆕 修复：message_str 只包含被引用消息的纯文本，被引用消息是纯图片
-            # （或只含图片+表情等非文字段）时它为空字符串，会导致引用内容丢失
-            # （表现为 "(无法获取引用内容)"）。此处回退到 Reply.chain 还原正文，
-            # 图片渲染为 [图片] 占位标记，让 AI 知道引用里有一张图。
-            if not (
-                isinstance(message_content, str) and message_content.strip()
-            ):
-                chain_content = resolve_reply_content(reply_component)
-                if chain_content:
-                    message_content = chain_content
-
-            # 检测被引用消息的发送者是否为AI自己
-            if sender_nickname and sender_id and str(sender_nickname) == str(sender_id):
-                sender_nickname = None
-            is_self = self_id and sender_id and str(sender_id) == str(self_id)
-            self_suffix = "(你)" if is_self else ""
-
-            # 🆕 构建引用消息格式：使用 >>> 明确分隔，让 AI 知道后面是引用内容
-            # [引用 >>> 发送者名字(你)(ID:xxx): 消息内容]（被引用者是AI自己时加(你)标记）
-            # 末尾追加 \n 使引用内容与正文之间有明显间隔
-            reply_text = ""
-            if sender_nickname and sender_id and message_content:
-                reply_text = f"[引用 >>> {sender_nickname}{self_suffix}(ID:{sender_id}): {message_content}]"
-            elif sender_id and message_content:
-                reply_text = f"[引用 >>> 未知用户{self_suffix}(ID:{sender_id}): {message_content}]"
-            elif sender_nickname and message_content:
-                reply_text = (
-                    f"[引用 >>> {sender_nickname}{self_suffix}: {message_content}]"
-                )
-            elif message_content:
-                reply_text = f"[引用 >>> {message_content}]"
-            else:
-                # 内容无法提取，但有发送者信息时保留引用框架
-                if sender_nickname and sender_id:
-                    reply_text = f"[引用 >>> {sender_nickname}{self_suffix}(ID:{sender_id}): (无法获取引用内容)]"
-                elif sender_id:
-                    reply_text = f"[引用 >>> 未知用户{self_suffix}(ID:{sender_id}): (无法获取引用内容)]"
-                elif sender_nickname:
-                    reply_text = (
-                        f"[引用 >>> {sender_nickname}{self_suffix}: (无法获取引用内容)]"
-                    )
-                else:
-                    if DEBUG_MODE:
-                        logger.info("[消息清理] 引用消息组件无有效内容，已跳过")
-                    return ""
-
-            if reply_text:
-                return reply_text.rstrip() + "\n"
-            return ""
-
-        except Exception as e:
-            if DEBUG_MODE:
-                logger.info(f"[消息清理] 格式化引用消息失败: {e}")
-            return ""
+        """直接渲染引用时也与图像处理链使用相同的文字和图片位置。"""
+        return format_reply(reply_component, self_id)
 
     @staticmethod
     def is_empty_at_message(
@@ -736,29 +709,33 @@ class MessageCleaner:
         return is_empty
 
     @staticmethod
-    def process_cached_message_images(message_text: str) -> tuple[bool, str]:
+    def process_cached_message_images(
+        message_text: str, image_urls: list[str] | None = None
+    ) -> tuple[bool, str]:
         """
         处理缓存消息中的图片
 
-        未通过概率筛选时，缓存的消息需要特殊处理图片：
-        - 如果消息只包含图片（纯图片），不缓存（返回 False）
-        - 如果消息是文本+图片，移除图片标记，只保留文本
+        被动收集和正常处理后退回缓存的消息共用这一规则：
+        - 原始图片数据不进入缓存
+        - 平台已自动理解出的图片描述会作为普通文本保留
+        - 未解析的原始图片占位会被直接移除，不写入失败占位
         - 如果消息只有文本，直接保留
 
         Args:
-            message_text: 原始消息文本（可能包含 [图片] 标记）
+            message_text: 原始消息或已处理的正文
+            image_urls: 本条消息直传时实际使用的图片路径，用于识别内联标记
 
         Returns:
             (should_cache, processed_text):
-            - should_cache: 是否应该缓存这条消息（False=纯图片，应丢弃）
-            - processed_text: 处理后的文本（移除了图片标记）
+            - should_cache: 是否应该缓存这条消息（False=过滤后严格为空字符串）
+            - processed_text: 处理后的文本（未解析图片占位已移除）
 
         Examples:
             >>> process_cached_message_images("[图片]")
-            (False, "")  # 纯图片，不缓存
+            (False, "")  # 纯未解析图片不缓存
 
             >>> process_cached_message_images("看这张图[图片]")
-            (True, "看这张图")  # 文本+图片，只保留文本
+            (True, "看这张图")
 
             >>> process_cached_message_images("你好啊")
             (True, "你好啊")  # 纯文本，直接保留
@@ -766,32 +743,20 @@ class MessageCleaner:
         if not message_text:
             return False, ""
 
-        # 移除所有图片标记
-        text_without_images = re.sub(r"\[图片\]", "", message_text)
-        text_without_images = text_without_images.strip()
+        # 只剥离本条直传图片对应的完整标记，保留用户输入的相似文字和窗口的 [附图]。
+        # 路径中可含方括号，先处理较长标记，防止短路径截断它。
+        processed_text = message_text
+        if image_urls and "[图片: " in message_text:
+            markers = {f"[图片: {path}]" for path in image_urls if path}
+            for marker in sorted(markers, key=len, reverse=True):
+                processed_text = processed_text.replace(marker, "")
 
-        # 判断是否是纯图片消息
-        if not text_without_images:
-            # 检查原消息是否包含图片标记
-            has_image = "[图片]" in message_text
-            if has_image:
-                if DEBUG_MODE:
-                    logger.info("[缓存-图片处理] 检测到纯图片消息，丢弃不缓存")
-                return False, ""
-            else:
-                # 原消息就是空的
-                if DEBUG_MODE:
-                    logger.info("[缓存-图片处理] 消息为空，不缓存")
-                return False, ""
-
-        # 检查是否有图片被移除
-        has_image = "[图片]" in message_text
-        if has_image:
-            if DEBUG_MODE:
-                logger.info(
-                    f"[缓存-图片处理] 移除图片标记，保留文本: {text_without_images[:100]}..."
-                )
-            return True, text_without_images
-        else:
-            # 纯文本消息，直接保留
-            return True, message_text
+        processed_text = re.sub(
+            r"\[图片\]|\[Image\]|\[图片（识别失败）\]|\[Image Captioning Failed\]",
+            "",
+            processed_text,
+        )
+        if DEBUG_MODE and processed_text != message_text:
+            logger.info("[缓存-图片处理] 已移除未解析的图片标记")
+        # 严格保留空白，只有正文完全为空才放弃缓存。
+        return processed_text != "", processed_text

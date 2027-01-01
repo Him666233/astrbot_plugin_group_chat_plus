@@ -3,20 +3,22 @@
 负责统一管理待决策消息的缓存、读取、合并和转正保存
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
-import re
 import time
 from typing import List, Dict, Optional, Set, Tuple
-from astrbot.api.event import AstrMessageEvent
-from astrbot.api.platform import AstrBotMessage, MessageMember, MessageType
-from astrbot.api import logger
+from ..compat_api.astrbot_api.astrbot_api_main import (
+    AstrBotMessage,
+    AstrMessageEvent,
+    logger,
+)
 
 from .message_processor import MessageProcessor
 from .message_cleaner import MessageCleaner
 from .proactive_chat_manager import ProactiveChatManager
 from .context_manager import ContextManager
+from . import history_record
 
 
 def _append_persistent_poke_event_text(base_text: str, event_text: str) -> str:
@@ -53,6 +55,7 @@ class MessageCacheManager:
         debug_mode: bool = False,
         include_timestamp: bool = True,
         include_sender_info: bool = True,
+        include_environment_info: bool = False,
     ):
         """
         初始化缓存管理器
@@ -63,6 +66,7 @@ class MessageCacheManager:
             debug_mode: 是否开启调试模式
             include_timestamp: 转正时是否包含时间戳
             include_sender_info: 转正时是否包含发送者信息
+            include_environment_info: 转正时是否包含环境标注（群名/群ID）
         """
         self.pending_messages_cache: Dict[str, List[dict]] = {}
         self.cache_ttl_seconds = cache_ttl_seconds
@@ -70,6 +74,7 @@ class MessageCacheManager:
         self.debug_mode = debug_mode
         self.include_timestamp = include_timestamp
         self.include_sender_info = include_sender_info
+        self.include_environment_info = include_environment_info
 
     def add_to_cache(
         self,
@@ -109,25 +114,17 @@ class MessageCacheManager:
             )
             return 0
 
-        # 🆕 进入缓存前统一剥离无信息图片标记和原始数据：
-        #   [图片]             → 剥离（纯占位符，缓存后文件不可用，无上下文价值）
-        #   [图片（识别失败）]   → 剥离（转换失败降级标记，同理）
-        #   image_urls          → 清空（缓存中图片文件路径不可用）
-        #   [图片内容: xxx]     → 保留（已成功解析为文字描述，AI 可读）
-        # 视频/语音/文件标记及路径保留（路径内联在标记中，有上下文提示价值）
-        # 复制一份避免修改调用方的原始 dict（该 dict 可能被用于当前消息保存）
-        message_data = dict(message_data)
-        _content = message_data.get("content", "") or ""
-        if _content:
-            _content = _content.replace("[图片（识别失败）]", "")
-            _content = re.sub(r"\[图片\]", "", _content).strip()
-            message_data["content"] = _content
-        message_data["image_urls"] = []
-
-        # 剥离后如果是空消息，直接跳过不缓存
-        if not message_data.get("content", ""):
-            logger.info(f"[缓存管理器] 消息剥离后为空，跳过缓存 (来源: {source})")
+        # 只清理待转存副本。当前请求、Smart 批次和本轮会话保存仍需要原始附件。
+        should_cache, content = MessageCleaner.process_cached_message_images(
+            message_data.get("content", ""), message_data.get("image_urls")
+        )
+        if not should_cache:
+            logger.info(f"[缓存管理器] 消息过滤后为空，跳过缓存 (来源: {source})")
             return 0
+
+        message_data = dict(message_data)
+        message_data["content"] = content
+        message_data["image_urls"] = []
 
         # 初始化缓存
         if chat_id not in self.pending_messages_cache:
@@ -160,7 +157,15 @@ class MessageCacheManager:
                     f"  [缓存管理器] 已清理过期缓存: {removed} 条（超过{self.cache_ttl_seconds}秒）"
                 )
 
-        # 步骤2: 限制缓存数量（在添加新消息前）
+        # 先按事件 ID 判重，重复投递不能挤掉队列里另一条有效消息。
+        keys = history_record.delivery_keys(message_data)
+        if keys and any(
+            keys & history_record.delivery_keys(stored)
+            for stored in self.pending_messages_cache[chat_id]
+        ):
+            return len(self.pending_messages_cache[chat_id])
+
+        # 限制缓存数量（在添加新消息前）
         if self.max_cache_count == 0:
             # 如果max_cache_count为0，清空所有缓存
             if self.pending_messages_cache[chat_id]:
@@ -176,7 +181,11 @@ class MessageCacheManager:
             if current_count >= self.max_cache_count:
                 # 一次性排序，然后批量删除
                 self.pending_messages_cache[chat_id].sort(
-                    key=lambda m: m.get("message_timestamp") or m.get("timestamp", 0)
+                    key=lambda m: (
+                        m.get("message_timestamp") or m.get("timestamp", 0),
+                        m.get("timestamp", 0),
+                        m.get("window_arrival_seq", 0),
+                    )
                 )
                 # 计算需要删除的数量（至少删除1条为新消息腾出空间）
                 to_remove = current_count - self.max_cache_count + 1
@@ -189,22 +198,6 @@ class MessageCacheManager:
                     chat_id
                 ][to_remove:]
 
-        # 步骤3: 防御性去重检查（双重保险）
-        # 🔧 虽然消息钩子已经做了去重，但这里再检查一次，防止异步逻辑导致的重复：
-        #    场景：从平台 LTM 获取图片描述时，如果平台的 session_chats 中有重复记录
-        #         （平台 LTM 没有去重机制），可能导致同一张图片被多次缓存
-        message_id = message_data.get("message_id", "")
-        if message_id:
-            for cached_msg in self.pending_messages_cache[chat_id]:
-                if cached_msg.get("message_id") == message_id:
-                    if self.debug_mode:
-                        content = message_data.get("content", "")
-                        logger.info(
-                            f"  [缓存防御性去重] 检测到重复 message_id，跳过: {content[:50]}..."
-                        )
-                    return len(self.pending_messages_cache[chat_id])
-
-        # 步骤4: 添加新消息到缓存
         self.pending_messages_cache[chat_id].append(message_data)
 
         cache_count = len(self.pending_messages_cache[chat_id])
@@ -306,180 +299,16 @@ class MessageCacheManager:
         if not cached_messages:
             return history_messages, 0, 0
 
-        cached_candidates_count = len(cached_messages)
-        dedup_skipped = 0
-        cached_messages_to_merge = []
-
-        # 🔧 去重处理：防止缓存消息与官方历史存储重复
-        # 注意：这里的去重与消息钩子的去重目的不同：
-        #   - 消息钩子去重：防止平台重复推送同一消息（同一个 event 被推送多次）
-        #   - 这里的去重：防止缓存消息与官方存储的历史消息重复（已转正的消息不应再次合并）
-        if history_messages:
-            # 构建去重集合（只存储 message_id）
-            history_message_ids = set()
-
-            for msg in history_messages:
-                if isinstance(msg, AstrBotMessage):
-                    # 收集 message_id
-                    msg_id = getattr(msg, "message_id", None)
-                    if (
-                        msg_id
-                        and not msg_id.startswith("cached_")
-                        and not msg_id.startswith("official_")
-                    ):
-                        history_message_ids.add(msg_id)
-                elif isinstance(msg, dict) and "message_id" in msg:
-                    msg_id = msg.get("message_id")
-                    if (
-                        msg_id
-                        and not str(msg_id).startswith("cached_")
-                        and not str(msg_id).startswith("official_")
-                    ):
-                        history_message_ids.add(msg_id)
-
-            # 构建 content+sender+timestamp 去重集合（作为 message_id 去重的补充）
-            # 🔧 v1.2.3.hotfix.2: Step A 已将缓存消息合并进 history_messages，
-            # 但 message_id 被重写为 cached_{timestamp} 格式，与原始 proc_xxx ID 不同。
-            # 仅靠 message_id 去重会漏掉这些消息。这里额外构建 content 指纹集合做二次去重。
-            history_content_fps: Set[str] = set()
-            for msg in history_messages:
-                if isinstance(msg, AstrBotMessage):
-                    _h_content = getattr(msg, "message_str", "") or ""
-                    _h_sender = ""
-                    if hasattr(msg, "sender") and msg.sender:
-                        _h_sender = getattr(msg.sender, "user_id", "") or ""
-                    _h_ts = getattr(msg, "timestamp", 0) or 0
-                    if _h_content:
-                        history_content_fps.add(
-                            f"c:{_h_content}|s:{_h_sender}|t:{_h_ts}"
-                        )
-
-            # 检查每条缓存消息是否重复（message_id 优先，content 指纹兜底）
-            for cached_msg in cached_messages:
-                if isinstance(cached_msg, dict):
-                    cached_msg_id = cached_msg.get("message_id")
-
-                    # 第一层：message_id 去重
-                    is_dup = False
-                    if cached_msg_id and not str(cached_msg_id).startswith("cached_"):
-                        if cached_msg_id in history_message_ids:
-                            is_dup = True
-
-                    # 第二层：content+sender+timestamp 指纹去重
-                    if not is_dup:
-                        _c_content = ContextManager._content_to_safe_text(
-                            cached_msg.get("content", "")
-                        ).strip()
-                        _c_sender = str(cached_msg.get("sender_id", "") or "")
-                        _c_ts = cached_msg.get("message_timestamp") or cached_msg.get(
-                            "timestamp", 0
-                        )
-                        if _c_content:
-                            _c_fp = f"c:{_c_content}|s:{_c_sender}|t:{_c_ts}"
-                            if _c_fp in history_content_fps:
-                                is_dup = True
-
-                    if is_dup:
-                        dedup_skipped += 1
-                        if self.debug_mode:
-                            content = cached_msg.get("content", "")
-                            logger.info(f"  [缓存去重] 跳过重复消息: {content[:50]}...")
-                        continue
-
-                    # 未重复，添加到合并列表
-                    cached_messages_to_merge.append(cached_msg)
-                    # 记录到去重集合
-                    if cached_msg_id and not str(cached_msg_id).startswith("cached_"):
-                        history_message_ids.add(cached_msg_id)
-                    # 同时记录 content 指纹
-                    _c_content = ContextManager._content_to_safe_text(
-                        cached_msg.get("content", "")
-                    ).strip()
-                    _c_sender = str(cached_msg.get("sender_id", "") or "")
-                    _c_ts = cached_msg.get("message_timestamp") or cached_msg.get(
-                        "timestamp", 0
-                    )
-                    if _c_content:
-                        history_content_fps.add(
-                            f"c:{_c_content}|s:{_c_sender}|t:{_c_ts}"
-                        )
-        else:
-            cached_messages_to_merge = cached_messages
-
+        candidates = ContextManager.cached_to_messages(
+            cached_messages, event.get_platform_name(), event.is_private_chat(),
+            chat_id, event.get_self_id(),
+        )
+        merged, skipped = history_record.combine(history_messages, candidates)
         if self.debug_mode:
             logger.info(
-                f"  [缓存管理器] 缓存候选: {cached_candidates_count} 条, "
-                f"去重跳过: {dedup_skipped} 条, 计划合并: {len(cached_messages_to_merge)} 条"
+                f"  [缓存管理器] 缓存候选: {len(candidates)} 条，按来源跳过: {skipped} 条"
             )
-
-        # 转换为 AstrBotMessage 对象
-        cached_astrbot_messages = []
-        for cached_msg in cached_messages_to_merge:
-            if isinstance(cached_msg, dict):
-                try:
-                    msg_obj = AstrBotMessage()
-                    msg_obj.message_str = (
-                        MessageProcessor.format_message_for_context_display(
-                            ContextManager._content_to_safe_text(
-                                cached_msg.get("content", "")
-                            ),
-                            cached_msg.get("mention_info"),
-                            cached_msg.get("is_at_all_message", False),
-                            cached_msg.get("persistent_poke_event_text", ""),
-                        )
-                    )
-                    msg_obj.platform_name = event.get_platform_name()
-                    msg_obj.timestamp = cached_msg.get(
-                        "message_timestamp"
-                    ) or cached_msg.get("timestamp", time.time())
-                    msg_obj.type = (
-                        MessageType.GROUP_MESSAGE
-                        if not event.is_private_chat()
-                        else MessageType.FRIEND_MESSAGE
-                    )
-                    if not event.is_private_chat():
-                        msg_obj.group_id = event.get_group_id()
-                    msg_obj.self_id = event.get_self_id()
-                    msg_obj.session_id = (
-                        event.session_id if hasattr(event, "session_id") else chat_id
-                    )
-                    msg_obj.message_id = (
-                        f"cached_{cached_msg.get('timestamp', time.time())}"
-                    )
-
-                    # 设置发送者信息
-                    sender_id = cached_msg.get("sender_id", "")
-                    sender_name = cached_msg.get("sender_name", "未知用户")
-                    if sender_id:
-                        msg_obj.sender = MessageMember(
-                            user_id=sender_id, nickname=sender_name
-                        )
-
-                    cached_astrbot_messages.append(msg_obj)
-                except Exception as e:
-                    logger.warning(
-                        f"[缓存管理器] 转换缓存消息为 AstrBotMessage 失败: {e}，跳过该消息"
-                    )
-            else:
-                cached_astrbot_messages.append(cached_msg)
-
-        # 合并并排序
-        if cached_astrbot_messages:
-            all_messages = history_messages + cached_astrbot_messages
-            all_messages.sort(
-                key=lambda msg: (
-                    msg.timestamp if hasattr(msg, "timestamp") and msg.timestamp else 0
-                )
-            )
-
-            if self.debug_mode:
-                logger.info(
-                    f"  [缓存管理器] 已合并 {len(cached_astrbot_messages)} 条缓存消息到历史"
-                )
-
-            return all_messages, len(cached_astrbot_messages), dedup_skipped
-
-        return history_messages, 0, dedup_skipped
+        return merged, len(candidates) - skipped, skipped
 
     def prepare_cache_for_save(
         self,
@@ -597,10 +426,15 @@ class MessageCacheManager:
                     persistent_poke_event_text=cached_msg.get(
                         "persistent_poke_event_text", ""
                     ),
+                    include_environment_info=self.include_environment_info,
+                    group_id=cached_msg.get("group_id", ""),
+                    group_name=cached_msg.get("group_name", ""),
+                    group_role=cached_msg.get("group_role", ""),
                 )
 
-                # 清理系统提示
-                msg_content = MessageCleaner.clean_message(msg_content)
+                # 清理系统提示；若清理结果只因 strip 变成空，则保留原始空白正文。
+                cleaned_msg_content = MessageCleaner.clean_message(msg_content)
+                msg_content = cleaned_msg_content if cleaned_msg_content != "" else msg_content
 
                 # 保存图片URL
                 cached_image_urls = cached_msg.get("image_urls", [])
@@ -616,6 +450,7 @@ class MessageCacheManager:
                         or cached_msg.get("timestamp", 0)
                     ),
                     "message_id": cached_msg.get("message_id", ""),
+                    "source_event_id": cached_msg.get("source_event_id", ""),
                 }
 
                 if cached_image_urls:
@@ -641,6 +476,7 @@ class MessageCacheManager:
         current_msg_timestamp: Optional[float],
         processing_msg_ids: Set[str],
         proactive_processing: bool = False,
+        saved_messages: Optional[List[dict]] = None,
     ) -> Tuple[int, int]:
         """
         清理已保存的缓存
@@ -651,6 +487,7 @@ class MessageCacheManager:
             current_msg_timestamp: 当前消息时间戳
             processing_msg_ids: 正在处理中的消息ID集合
             proactive_processing: 是否主动对话正在处理
+            saved_messages: 本轮已成功提交的缓存快照，未在其中的消息继续保留
 
         Returns:
             (cleared_count, remaining_count)
@@ -667,7 +504,15 @@ class MessageCacheManager:
 
         original_count = len(self.pending_messages_cache[chat_id])
 
-        # 保留：时间戳晚于当前消息的 或 正在处理中的消息 或 窗口缓冲消息
+        saved_ids = None
+        if saved_messages is not None:
+            saved_ids = {
+                item["message_id"] for item in saved_messages
+                if isinstance(item, dict) and item.get("message_id")
+            }
+            if current_msg_id:
+                saved_ids.add(current_msg_id)
+
         new_cache = []
         for msg in self.pending_messages_cache[chat_id]:
             msg_id = msg.get("message_id")
@@ -683,10 +528,17 @@ class MessageCacheManager:
                 new_cache.append(msg)
                 continue
 
-            # 保留时间戳晚于当前消息的缓存消息
-            if current_msg_timestamp and msg_timestamp > current_msg_timestamp:
+            # 不能按时间清除保存期间到达的记录，即使平台给出了同一时间戳。
+            if saved_ids is not None:
+                if msg_id not in saved_ids:
+                    new_cache.append(msg)
+            elif (
+                current_msg_timestamp
+                and msg_timestamp >= current_msg_timestamp
+                and (not current_msg_id or msg_id != current_msg_id)
+            ):
+                # 旧调用未传快照时，与准备阶段排除同时间消息的条件一致。
                 new_cache.append(msg)
-                continue
 
         self.pending_messages_cache[chat_id] = new_cache
         cleared_count = original_count - len(new_cache)
@@ -761,12 +613,18 @@ class MessageCacheManager:
     def get_window_buffered_messages(
         self,
         chat_id: str,
+        sender_id: Optional[str] = None,
+        token: int = 0,
+        merge_group_id: str = "",
     ) -> List[dict]:
         """
         获取窗口缓冲消息（用于拼接到当前消息下方的追加区域）
 
         Args:
             chat_id: 会话ID
+            sender_id: 指定发送者时仅返回该用户的窗口消息
+            token: 窗口令牌，>0 时仅返回同一窗口批次的消息
+            merge_group_id: Smart 窗口融合组ID；非空时精确返回该融合组内全部窗口消息
 
         Returns:
             窗口缓冲消息列表（window_buffered=True 的消息），按时间排序
@@ -774,24 +632,100 @@ class MessageCacheManager:
         if chat_id not in self.pending_messages_cache:
             return []
 
-        window_msgs = [
-            msg
-            for msg in self.pending_messages_cache[chat_id]
-            if msg.get("window_buffered", False)
-        ]
+        merge_group_id = str(merge_group_id or "").strip()
+        window_msgs = []
+        for msg in self.pending_messages_cache[chat_id]:
+            if not msg.get("window_buffered", False):
+                continue
+            if merge_group_id:
+                if str(msg.get("gww_merge_group_id", "") or "") != merge_group_id:
+                    continue
+            else:
+                if sender_id is not None and str(msg.get("sender_id", "")) != str(
+                    sender_id
+                ):
+                    continue
+                if token > 0 and msg.get("gww_token") != token:
+                    continue
+            window_msgs.append(msg)
 
-        # 按时间排序
+        # 平台时间只有秒精度时，用到达时间稳定同秒图文的排列。
         window_msgs.sort(
-            key=lambda m: m.get("message_timestamp") or m.get("timestamp", 0)
+            key=lambda m: (
+                m.get("message_timestamp") or m.get("timestamp", 0),
+                m.get("timestamp", 0),
+                m.get("window_arrival_seq", 0),
+            )
         )
 
         return window_msgs
 
+    def mark_window_buffered_merge_group(
+        self,
+        chat_id: str,
+        merge_group_id: str,
+        window_refs: List[dict],
+    ) -> int:
+        """
+        给指定窗口批次内的窗口缓冲消息打 Smart 融合组标记。
+
+        只匹配显式传入的 (sender_id, gww_token)，不会扫描或污染其他窗口。
+        原有 gww_token 保留，普通窗口管理逻辑不受影响。
+        """
+        if chat_id not in self.pending_messages_cache:
+            return 0
+
+        merge_group_id = str(merge_group_id or "").strip()
+        if not merge_group_id:
+            return 0
+
+        ref_pairs = set()
+        for ref in window_refs or []:
+            if not isinstance(ref, dict):
+                continue
+            sender = str(ref.get("sender_id", "") or "")
+            try:
+                token = int(ref.get("token") or 0)
+            except Exception:
+                token = 0
+            if sender and token > 0:
+                ref_pairs.add((sender, token))
+
+        if not ref_pairs:
+            return 0
+
+        marked_count = 0
+        for msg in self.pending_messages_cache[chat_id]:
+            if not isinstance(msg, dict) or not msg.get("window_buffered", False):
+                continue
+            try:
+                msg_token = int(msg.get("gww_token") or 0)
+            except Exception:
+                msg_token = 0
+            msg_pair = (str(msg.get("sender_id", "") or ""), msg_token)
+            if msg_pair not in ref_pairs:
+                continue
+            existing_group = str(msg.get("gww_merge_group_id", "") or "").strip()
+            if existing_group and existing_group != merge_group_id:
+                continue
+            if str(msg.get("gww_merge_group_id", "") or "") != merge_group_id:
+                msg["gww_merge_group_id"] = merge_group_id
+            marked_count += 1
+
+        if marked_count > 0:
+            logger.info(
+                f"  [缓存管理器] 已为 {marked_count} 条窗口缓冲消息标记 Smart 融合组"
+                f"（merge_group={merge_group_id}）"
+            )
+
+        return marked_count
+
     def convert_window_buffered_to_regular(
         self,
         chat_id: str,
-        sender_id: str,
+        sender_id: str = "",
         token: int = 0,
+        merge_group_id: str = "",
     ) -> int:
         """
         将指定会话中指定用户的窗口缓冲消息转换为普通缓存消息
@@ -810,6 +744,7 @@ class MessageCacheManager:
             chat_id: 会话ID
             sender_id: 发送者ID（仅转换该用户的消息）
             token: 窗口令牌（0=无令牌匹配，>0=精确匹配 gww_token）
+            merge_group_id: Smart 窗口融合组ID；非空时转换该融合组内全部窗口消息
 
         Returns:
             转换的消息数量
@@ -817,24 +752,33 @@ class MessageCacheManager:
         if chat_id not in self.pending_messages_cache:
             return 0
 
+        merge_group_id = str(merge_group_id or "").strip()
         converted_count = 0
         for msg in self.pending_messages_cache[chat_id]:
-            if not (
-                isinstance(msg, dict)
-                and msg.get("window_buffered", False)
-                and str(msg.get("sender_id", "")) == str(sender_id)
-            ):
+            if not (isinstance(msg, dict) and msg.get("window_buffered", False)):
                 continue
-            # 令牌过滤：有令牌时只转换匹配的批次，防止跨窗口污染
-            if token > 0 and msg.get("gww_token") != token:
-                continue
+            if merge_group_id:
+                if str(msg.get("gww_merge_group_id", "") or "") != merge_group_id:
+                    continue
+            else:
+                if str(msg.get("sender_id", "")) != str(sender_id):
+                    continue
+                # 令牌过滤：有令牌时只转换匹配的批次，防止跨窗口污染
+                if token > 0 and msg.get("gww_token") != token:
+                    continue
             msg.pop("window_buffered", None)
+            msg.pop("gww_merge_group_id", None)
             converted_count += 1
 
         if converted_count > 0:
-            _token_info = f"（令牌={token}）" if token > 0 else "（无令牌，全部转换）"
+            if merge_group_id:
+                _token_info = f"（融合组={merge_group_id}）"
+                _target_info = "Smart融合组"
+            else:
+                _token_info = f"（令牌={token}）" if token > 0 else "（无令牌，全部转换）"
+                _target_info = f"用户 {sender_id}"
             logger.info(
-                f"  [缓存管理器] 已将用户 {sender_id} 的 {converted_count} 条"
+                f"  [缓存管理器] 已将{_target_info}的 {converted_count} 条"
                 f" 窗口缓冲消息转换为普通缓存{_token_info}，避免上下文顺序错乱"
             )
 
@@ -844,6 +788,9 @@ class MessageCacheManager:
         self,
         chat_id: str,
         processing_msg_ids: Optional[Set[str]] = None,
+        sender_id: Optional[str] = None,
+        token: int = 0,
+        merge_group_id: str = "",
     ) -> List[dict]:
         """
         准备窗口缓冲消息的转正数据（Phase-2 保存，在AI回复之后）
@@ -851,6 +798,9 @@ class MessageCacheManager:
         Args:
             chat_id: 会话ID
             processing_msg_ids: 正在处理中的消息ID集合
+            sender_id: 指定发送者时仅转正该用户的窗口消息
+            token: 窗口令牌，>0 时仅转正同一窗口批次的消息
+            merge_group_id: Smart 窗口融合组ID；非空时转正该融合组内全部窗口消息
 
         Returns:
             待转正的窗口缓冲消息列表（已添加元数据）
@@ -858,7 +808,12 @@ class MessageCacheManager:
         if processing_msg_ids is None:
             processing_msg_ids = set()
 
-        window_msgs = self.get_window_buffered_messages(chat_id)
+        window_msgs = self.get_window_buffered_messages(
+            chat_id,
+            sender_id=sender_id,
+            token=token,
+            merge_group_id=merge_group_id,
+        )
         if not window_msgs:
             return []
 
@@ -904,10 +859,15 @@ class MessageCacheManager:
                 persistent_poke_event_text=cached_msg.get(
                     "persistent_poke_event_text", ""
                 ),
+                include_environment_info=self.include_environment_info,
+                group_id=cached_msg.get("group_id", ""),
+                group_name=cached_msg.get("group_name", ""),
+                group_role=cached_msg.get("group_role", ""),
             )
 
-            # 清理系统提示
-            msg_content = MessageCleaner.clean_message(msg_content)
+            # 清理系统提示；若清理结果只因 strip 变成空，则保留原始空白正文。
+            cleaned_msg_content = MessageCleaner.clean_message(msg_content)
+            msg_content = cleaned_msg_content if cleaned_msg_content != "" else msg_content
 
             # 保存图片URL
             cached_image_urls = cached_msg.get("image_urls", [])
@@ -920,6 +880,7 @@ class MessageCacheManager:
                 "message_timestamp": cached_msg.get("message_timestamp")
                 or cached_msg.get("timestamp", 0),
                 "message_id": cached_msg.get("message_id", ""),
+                "source_event_id": cached_msg.get("source_event_id", ""),
             }
 
             if cached_image_urls:
@@ -932,7 +893,13 @@ class MessageCacheManager:
                 _smart_msg_id = cached_msg.get("message_id", "")[:16]
                 smart_merged_reply = f"[Smart合并] {_smart_sender}的消息已与同期消息合并处理，AI已在合并回复中一并回应，无需重复回答（ref:{_smart_msg_id}）"
                 cached_messages_to_convert.append(
-                    {"role": "assistant", "content": smart_merged_reply}
+                    {
+                        "role": "assistant",
+                        "content": smart_merged_reply,
+                        "message_timestamp": convert_entry["message_timestamp"],
+                        "message_id": "smart_" + history_record.record_id(cached_msg)
+                        if history_record.record_id(cached_msg) else "",
+                    }
                 )
                 if self.debug_mode:
                     logger.info(
@@ -951,6 +918,9 @@ class MessageCacheManager:
         self,
         chat_id: str,
         saved_msg_ids: Optional[Set[str]] = None,
+        sender_id: Optional[str] = None,
+        token: int = 0,
+        merge_group_id: str = "",
     ) -> Tuple[int, int]:
         """
         清理已保存的窗口缓冲消息（Phase-2 完成后调用）
@@ -959,6 +929,9 @@ class MessageCacheManager:
             chat_id: 会话ID
             saved_msg_ids: 已保存的消息ID集合（仅清除这些消息）。
                           为 None 时清除所有窗口缓冲消息。
+            sender_id: 指定发送者时仅清除该用户的窗口消息
+            token: 窗口令牌，>0 时仅清除同一窗口批次的消息
+            merge_group_id: Smart 窗口融合组ID；非空时清理该融合组内全部窗口消息
 
         Returns:
             (cleared_count, remaining_count)
@@ -967,24 +940,26 @@ class MessageCacheManager:
             return 0, 0
 
         original_count = len(self.pending_messages_cache[chat_id])
+        merge_group_id = str(merge_group_id or "").strip()
 
-        if saved_msg_ids is not None:
-            # 仅清除已保存的窗口缓冲消息
-            self.pending_messages_cache[chat_id] = [
-                msg
-                for msg in self.pending_messages_cache[chat_id]
-                if not (
-                    msg.get("window_buffered", False)
-                    and msg.get("message_id") in saved_msg_ids
-                )
-            ]
-        else:
-            # 清除所有窗口缓冲消息
-            self.pending_messages_cache[chat_id] = [
-                msg
-                for msg in self.pending_messages_cache[chat_id]
-                if not msg.get("window_buffered", False)
-            ]
+        def should_clear(msg: dict) -> bool:
+            if not msg.get("window_buffered", False):
+                return False
+            if saved_msg_ids is not None and msg.get("message_id") not in saved_msg_ids:
+                return False
+            if merge_group_id:
+                return str(msg.get("gww_merge_group_id", "") or "") == merge_group_id
+            if sender_id is not None and str(msg.get("sender_id", "")) != str(
+                sender_id
+            ):
+                return False
+            if token > 0 and msg.get("gww_token") != token:
+                return False
+            return True
+
+        self.pending_messages_cache[chat_id] = [
+            msg for msg in self.pending_messages_cache[chat_id] if not should_clear(msg)
+        ]
 
         remaining_count = len(self.pending_messages_cache[chat_id])
         cleared_count = original_count - remaining_count

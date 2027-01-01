@@ -3,16 +3,16 @@
 负责提取和提醒AI当前可用的工具
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 from typing import List, Dict, Optional, Any
 
 from astrbot.api import logger
-from astrbot.api.all import *
 from astrbot.api.event import AstrMessageEvent
 from astrbot.core.star.context import Context
 from astrbot.core.star.star import star_map
+from .persona_selection import selected_tools, session_persona
 
 # 详细日志开关（与 main.py 同款方式：单独用 if 控制）
 DEBUG_MODE: bool = False
@@ -291,58 +291,15 @@ class ToolsReminder:
             工具名称列表，None表示使用所有工具（人格未限制或旧版不支持）
         """
         try:
-            # 检查是否有persona_manager和conversation_manager（兼容旧版AstrBot）
-            if not hasattr(context, "persona_manager") or not hasattr(
-                context, "conversation_manager"
-            ):
-                if DEBUG_MODE:
-                    logger.info("当前AstrBot版本不支持人格工具过滤,使用全部工具")
-                return None
-
-            persona_mgr = context.persona_manager
-            conv_mgr = context.conversation_manager
-
-            if not persona_mgr or not conv_mgr:
-                return None
-
-            # 获取当前会话的conversation_id
-            curr_cid = await conv_mgr.get_curr_conversation_id(unified_msg_origin)
-            if not curr_cid:
-                return None
-
-            # 获取当前会话对象，提取persona_id
-            conv = await conv_mgr.get_conversation(unified_msg_origin, curr_cid)
-            if not conv:
-                return None
-
-            conversation_persona_id = getattr(conv, "persona_id", None)
-
-            # 解析当前生效的人格
-            persona_id, persona, _, _ = await persona_mgr.resolve_selected_persona(
-                umo=unified_msg_origin,
-                conversation_persona_id=conversation_persona_id,
-                platform_name=platform_name,
+            _, persona = await session_persona(
+                context, unified_msg_origin, platform_name
             )
-
-            if not persona:
+            if persona.get("tools") is None:
                 return None
-
-            # 获取人格的tools字段
-            persona_tools = persona.get("tools", None)
-
-            if persona_tools is None:
-                # None表示使用所有工具
-                if DEBUG_MODE:
-                    logger.info(f"人格 {persona_id} 未限制工具,使用全部工具")
-                return None
-
-            if DEBUG_MODE:
-                logger.info(f"人格 {persona_id} 限制工具列表: {persona_tools}")
-            return persona_tools
-
-        except Exception as e:
-            logger.warning(f"获取人格工具列表失败,回退到全部工具: {e}")
-            return None
+            return [tool.name for tool in selected_tools(context, persona).tools]
+        except Exception as exc:
+            logger.warning(f"获取人格工具列表失败，省略本次工具提醒: {exc}")
+            return []
 
     @staticmethod
     def inject_tools_to_message(

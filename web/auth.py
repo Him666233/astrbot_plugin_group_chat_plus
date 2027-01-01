@@ -4,6 +4,7 @@ Argon2id 密码哈希（内存硬化，防 GPU 暴力破解）+ JWT + 服务端�
 支持从旧版 PBKDF2-SHA256 透明自动迁移，用户无感知
 """
 
+import asyncio
 import hashlib
 import hmac
 import ipaddress
@@ -15,6 +16,10 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+
+from . import WebAuthDataError, WebDependencyError
+from .secure_storage import atomic_write, save_json
+from .two_factor import TwoFactor
 
 # Logger 导入（兼容 astrbot 环境）
 try:
@@ -33,12 +38,13 @@ except ImportError:
 
     logger = _FallbackLogger()
 
+_ARGON2_PACKAGE = "argon2-cffi>=23.1.0"
+_ARGON2_ERRORS = (ImportError, OSError, RuntimeError, TypeError, ValueError, AttributeError, SystemError)
 _DEFAULT_PW_LENGTH = 12
 ARGON2_TIME_COST = 3
 ARGON2_MEMORY_COST = 65536
-ARGON2_PARALLELISM = 4
+ARGON2_PARALLELISM = 2
 HASH_VERSION_ARGON2 = "argon2id"
-HASH_VERSION_PBKDF2 = "pbkdf2"
 PBKDF2_ITERATIONS = 100000
 JWT_EXPIRY = 86400
 _SESSION_HISTORY_RETENTION = 7 * 24 * 60 * 60
@@ -47,6 +53,7 @@ _MAX_REVOKED_REVISIONS = 16
 try:
     from argon2 import PasswordHasher
     from argon2.exceptions import (
+        HashingError,
         InvalidHashError,
         VerificationError,
         VerifyMismatchError,
@@ -59,14 +66,23 @@ try:
         hash_len=32,
         salt_len=16,
     )
-    _ARGON2_AVAILABLE = True
-except ImportError:
+except _ARGON2_ERRORS:
+    # 桌面版迁移时，二进制绑定还可能因系统或架构不匹配而无法加载。
     _ph = None
-    _ARGON2_AVAILABLE = False
-    logger.warning(
-        "⚠️ argon2-cffi 未安装，密码哈希将回退到 PBKDF2-SHA256。"
-        "请执行 pip install argon2-cffi>=23.1.0 以启用 Argon2id 保护。"
-    )
+
+
+def _require_argon2():
+    if not callable(getattr(_ph, "hash", None)) or not callable(
+        getattr(_ph, "verify", None)
+    ):
+        raise WebDependencyError(_ARGON2_PACKAGE)
+    return _ph
+
+
+def prepare_web_auth(config=None) -> TwoFactor:
+    """先验证面板依赖和动态码配置，成功后才允许迁移、生成或重置凭据。"""
+    _require_argon2()
+    return TwoFactor(config if config is not None else {})
 
 
 @dataclass
@@ -116,45 +132,38 @@ def _hash_user_agent(user_agent: str) -> str:
 
 
 def hash_password_argon2(password: str) -> str:
-    if not _ARGON2_AVAILABLE:
-        raise RuntimeError("argon2-cffi 未安装，无法使用 Argon2id 哈希")
-    return _ph.hash(password)
-
-
-def hash_password(password: str, salt: bytes = None) -> tuple:
-    if _ARGON2_AVAILABLE:
-        return hash_password_argon2(password), ""
-    if salt is None:
-        salt = os.urandom(32)
-    dk = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS
-    )
-    return dk.hex(), salt.hex()
+    hasher = _require_argon2()
+    try:
+        return hasher.hash(password)
+    except (HashingError, *_ARGON2_ERRORS):
+        raise WebDependencyError(_ARGON2_PACKAGE) from None
 
 
 def verify_password(password: str, stored_hash: str, salt_hex: str = "") -> bool:
+    if not isinstance(stored_hash, str) or not stored_hash:
+        raise WebAuthDataError()
     if stored_hash.startswith("$argon2"):
-        if not _ARGON2_AVAILABLE:
-            logger.error(
-                "auth.json 使用 Argon2id 哈希，但 argon2-cffi 未安装，无法验证密码"
-            )
-            return False
+        hasher = _require_argon2()
         try:
-            return _ph.verify(stored_hash, password)
-        except (VerifyMismatchError, VerificationError, InvalidHashError):
+            return hasher.verify(stored_hash, password)
+        except VerifyMismatchError:
             return False
-        except Exception:
-            return False
+        except (InvalidHashError, VerificationError):
+            raise WebAuthDataError() from None
+        except _ARGON2_ERRORS:
+            # 库加载或执行失败不代表用户输错密码，不能累计登录失败次数。
+            raise WebDependencyError(_ARGON2_PACKAGE) from None
 
-    if not salt_hex:
-        return False
-    dk = hashlib.pbkdf2_hmac(
-        "sha256",
-        password.encode("utf-8"),
-        bytes.fromhex(salt_hex),
-        PBKDF2_ITERATIONS,
-    )
-    return hmac.compare_digest(dk.hex(), stored_hash)
+    # 仅保留历史 PBKDF2 凭据校验。新密码、改密与重置始终使用 Argon2id。
+    try:
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(stored_hash)
+    except (TypeError, ValueError):
+        raise WebAuthDataError() from None
+    if not salt or len(expected) != hashlib.sha256().digest_size:
+        raise WebAuthDataError()
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return hmac.compare_digest(dk, expected)
 
 
 def create_jwt(payload: dict, secret: str) -> str:
@@ -191,9 +200,22 @@ def verify_jwt(token: str, secret: str) -> tuple[dict | None, str | None]:
 class AuthManager:
     """认证管理器 - 管理密码存储、JWT 和服务端会话"""
 
-    def __init__(self, data_dir: str):
+    def __init__(self, data_dir: str, config=None, *, two_factor: TwoFactor | None = None):
+        # 直接创建认证管理器时也要先检查依赖，不能绕过 Web 服务的启动检查。
+        if two_factor is None:
+            two_factor = prepare_web_auth(config)
+        else:
+            _require_argon2()
+            if (
+                config is not None
+                and config.get("web_panel_2fa_enabled", False) is not two_factor.enabled
+            ):
+                raise ValueError("二次验证设置已变更，请重载 Web 面板")
+        self.two_factor = two_factor
+        self._login_lock = asyncio.Lock()
         self.data_dir = Path(data_dir) / "web_data"
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.initial_password_file = self.data_dir / "initial_password.txt"
         self.auth_file = self.data_dir / "auth.json"
         self.jwt_secret_file = self.data_dir / "jwt_secret.json"
         self.sessions_file = self.data_dir / "sessions.json"
@@ -205,13 +227,10 @@ class AuthManager:
         self._cleanup_sessions(persist=True)
 
     def _build_auth_data(self, password: str, password_changed: bool) -> dict:
-        pw_hash, salt = hash_password(password)
         return {
-            "password_hash": pw_hash,
-            "salt": salt,
-            "hash_version": HASH_VERSION_ARGON2
-            if _ARGON2_AVAILABLE
-            else HASH_VERSION_PBKDF2,
+            "password_hash": hash_password_argon2(password),
+            "salt": "",
+            "hash_version": HASH_VERSION_ARGON2,
             "password_changed": password_changed,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
@@ -226,25 +245,18 @@ class AuthManager:
 
     def _set_temporary_password(self, password: str, *, reason: str):
         self._auth_data = self._build_auth_data(password, password_changed=False)
+        previous = self._jwt_data or {}
         self._jwt_data = self._build_jwt_data()
-        self._jwt_data["_temp_plain_password"] = password
+        self._jwt_data["two_factor_revision"] = self.two_factor.revision
+        if "last_otp_step" in previous:
+            self._jwt_data["last_otp_step"] = previous["last_otp_step"]
         self._sessions = {}
+        atomic_write(self.initial_password_file, password + "\n")
         self._save()
         self._save_jwt()
         self._save_sessions()
-        if reason == "initial":
-            logger.warning(f"🔑 Web 面板初始密码已随机生成: {password}")
-            logger.warning(
-                "⚠️ 安全警告：此默认密码以明文方式暂存于 jwt_secret.json 中，"
-                "请务必登录后立即修改为自定义密码！修改后明文副本将自动删除。"
-                "若不及时修改，存在密码泄露风险。"
-            )
-        elif reason == "reset":
-            logger.warning(f"🔑 Web 面板密码已重置为: {password}")
-            logger.warning(
-                "⚠️ 安全警告：新重置的默认密码以明文方式暂存于 jwt_secret.json 中，"
-                "请尽快登录并修改为自定义密码！修改后明文副本将自动删除。"
-            )
+        if reason == "reset":
+            self._remind_temp_password_if_needed()
 
     def _ensure_auth_file(self):
         if not self.auth_file.exists():
@@ -298,31 +310,36 @@ class AuthManager:
             self._save_jwt()
 
     def _remind_temp_password_if_needed(self):
+        # 兼容旧内测版。迁移一次明文副本，任何时候都不将密码写入日志。
+        old = self._jwt_data.pop("_temp_plain_password", None)
+        if old:
+            if not self.password_changed:
+                atomic_write(self.initial_password_file, old + "\n")
+            self._save_jwt()
         if self.password_changed:
-            return
-        temp_pw = self._jwt_data.get("_temp_plain_password")
-        if temp_pw:
-            logger.warning(f"🔑 Web 面板当前仍在使用初始随机密码: {temp_pw}")
-            logger.warning(
-                "⚠️ 安全警告：默认密码以明文方式暂存于 jwt_secret.json 中，"
-                "请尽快登录并修改为自定义密码！修改后明文副本将自动删除。"
-                "继续使用默认密码存在安全风险。"
-            )
+            self.initial_password_file.unlink(missing_ok=True)
+        elif self.initial_password_file.exists():
+            logger.warning("Web 初始密码请在插件数据目录 web_data/initial_password.txt 中查看。改密后自动删除。")
         else:
-            logger.warning(
-                "⚠️ Web 面板当前仍在使用初始密码（明文副本不可用），"
-                "如遗忘密码请在插件配置中触发密码重置。建议尽快修改为自定义密码。"
-            )
+            logger.warning("Web 初始密码文件不存在，如需重置请在 AstrBot 插件配置中操作。")
 
     def _load(self):
-        with open(self.auth_file, "r", encoding="utf-8") as f:
-            self._auth_data = json.load(f)
+        try:
+            with open(self.auth_file, "r", encoding="utf-8") as f:
+                self._auth_data = json.load(f)
+        except (OSError, ValueError):
+            raise WebAuthDataError() from None
+        if not isinstance(self._auth_data, dict):
+            raise WebAuthDataError()
 
     def _load_jwt(self):
         try:
             with open(self.jwt_secret_file, "r", encoding="utf-8") as f:
                 self._jwt_data = json.load(f)
-        except Exception:
+        except Exception as e:
+            logger.warning(
+                f"🔒 jwt_secret.json 读取失败，已生成新的 JWT 密钥，所有现存会话将失效: {e}"
+            )
             self._jwt_data = self._build_jwt_data()
             self._save_jwt()
         self._jwt_data.setdefault("jwt_secret", os.urandom(32).hex())
@@ -350,16 +367,13 @@ class AuthManager:
             for k, v in self._auth_data.items()
             if k not in ("jwt_secret", "_web_initiated_reload")
         }
-        with open(self.auth_file, "w", encoding="utf-8") as f:
-            json.dump(save_data, f, indent=2, ensure_ascii=False)
+        save_json(self.auth_file, save_data)
 
     def _save_jwt(self):
-        with open(self.jwt_secret_file, "w", encoding="utf-8") as f:
-            json.dump(self._jwt_data, f, indent=2, ensure_ascii=False)
+        save_json(self.jwt_secret_file, self._jwt_data)
 
     def _save_sessions(self):
-        with open(self.sessions_file, "w", encoding="utf-8") as f:
-            json.dump(self._sessions, f, indent=2, ensure_ascii=False)
+        save_json(self.sessions_file, self._sessions)
 
     def _cleanup_sessions(self, persist: bool = False):
         now = _now()
@@ -387,6 +401,10 @@ class AuthManager:
                 changed = True
         if changed and persist:
             self._save_sessions()
+
+    def cleanup_sessions(self):
+        """清理过期/过旧会话，供 Web 后台维护任务定期调用。"""
+        self._cleanup_sessions(persist=True)
 
     def _advance_token_revision(self, reason: str):
         current = int(self._jwt_data.get("token_revision", 1))
@@ -466,30 +484,42 @@ class AuthManager:
     def token_revision(self) -> int:
         return int(self._jwt_data.get("token_revision", 1))
 
-    def login(
+    async def login(
         self,
         password: str,
         client_ip: str | None = None,
         device_id: str | None = None,
         user_agent: str = "",
+        otp: str = "",
     ) -> dict | None:
-        # 每次成功登录都会创建独立 sid / device_id，对应独立会话。
-        # 因此多设备、多浏览器、多次登录并存是允许的，默认不会互踢。
-        if not verify_password(
-            password,
-            self._auth_data["password_hash"],
-            self._auth_data.get("salt", ""),
-        ):
-            return None
+        # 慢哈希移出 AstrBot 事件循环，单个面板同时只执行一次登录校验。
+        async with self._login_lock:
+            stored_hash = self._auth_data.get("password_hash")
+            valid = await asyncio.to_thread(
+                verify_password, password, stored_hash, self._auth_data.get("salt", "")
+            )
+            if not valid or stored_hash != self._auth_data["password_hash"]:
+                return None
+            if not self.two_factor.consume(otp, self._jwt_data):
+                return None
+            if self.two_factor.enabled:
+                # 成功持久化后才签发会话，防止重载后复用刚刚用过的动态码。
+                self._save_jwt()
 
-        if _ARGON2_AVAILABLE and not self._auth_data["password_hash"].startswith(
-            "$argon2"
-        ):
-            self._auth_data["password_hash"] = hash_password_argon2(password)
-            self._auth_data["salt"] = ""
-            self._auth_data["hash_version"] = HASH_VERSION_ARGON2
-            self._save()
-            logger.info("🔒 密码哈希已从 PBKDF2 自动升级至 Argon2id（更强抗暴力破解）")
+            if not stored_hash.startswith("$argon2"):
+                # 完成全部认证后再升级旧记录，昂贵的哈希计算不阻塞群消息。
+                upgraded = await asyncio.to_thread(hash_password_argon2, password)
+                if stored_hash != self._auth_data["password_hash"]:
+                    return None
+                updated = dict(
+                    self._auth_data,
+                    password_hash=upgraded,
+                    salt="",
+                    hash_version=HASH_VERSION_ARGON2,
+                )
+                save_json(self.auth_file, updated)
+                self._auth_data = updated
+                logger.info("Web 面板旧密码记录已升级至 Argon2id")
 
         self._cleanup_sessions(persist=True)
         session = self._create_session(
@@ -616,29 +646,43 @@ class AuthManager:
         session["revoked_at"] = _now()
         self._save_sessions()
 
-    def change_password(self, old_password: str, new_password: str) -> bool:
-        if not verify_password(
-            old_password,
-            self._auth_data["password_hash"],
-            self._auth_data.get("salt", ""),
-        ):
+    async def change_password(self, old_password: str, new_password: str) -> bool:
+        if not isinstance(old_password, str) or not 1 <= len(old_password) <= 128:
             return False
-        pw_hash, salt = hash_password(new_password)
-        self._auth_data["password_hash"] = pw_hash
-        self._auth_data["salt"] = salt
-        self._auth_data["hash_version"] = (
-            HASH_VERSION_ARGON2 if _ARGON2_AVAILABLE else HASH_VERSION_PBKDF2
-        )
-        self._auth_data["password_changed"] = True
-        self._save()
-        self._jwt_data.pop("_temp_plain_password", None)
-        self._advance_token_revision(AuthFailureReason.PASSWORD_CHANGED)
-        self._revoke_all_sessions(AuthFailureReason.PASSWORD_CHANGED)
-        return True
+        if not isinstance(new_password, str) or not 8 <= len(new_password) <= 128:
+            return False
+        if new_password == old_password or not new_password.strip():
+            return False
+        # 与登录共用锁，避免并行计算密码哈希阻塞群消息或接受过期口令。
+        async with self._login_lock:
+            stored = self._auth_data.get("password_hash")
+            if not await asyncio.to_thread(
+                verify_password, old_password, stored, self._auth_data.get("salt", "")
+            ):
+                return False
+            pw_hash = await asyncio.to_thread(hash_password_argon2, new_password)
+            if stored != self._auth_data["password_hash"]:
+                return False
+            updated = dict(
+                self._auth_data,
+                password_hash=pw_hash,
+                salt="",
+                hash_version=HASH_VERSION_ARGON2,
+                password_changed=True,
+            )
+            save_json(self.auth_file, updated)
+            self._auth_data = updated
+            self._advance_token_revision(AuthFailureReason.PASSWORD_CHANGED)
+            self._revoke_all_sessions(AuthFailureReason.PASSWORD_CHANGED)
+            self.initial_password_file.unlink(missing_ok=True)
+            return True
 
     def rotate_jwt_secret(self) -> bool:
-        if self._jwt_data.get("_web_initiated_reload"):
-            self._jwt_data.pop("_web_initiated_reload", None)
+        old_revision = self._jwt_data.get("two_factor_revision")
+        self._jwt_data["two_factor_revision"] = self.two_factor.revision
+        preserve = self._jwt_data.pop("_web_initiated_reload", False)
+        if (type(preserve) in (int, float) and 0 <= time.time() - preserve < 120
+                and old_revision == self.two_factor.revision):
             self._save_jwt()
             logger.info("🔑 Web 面板发起的重启，登录态保留")
             return True
@@ -648,7 +692,7 @@ class AuthManager:
         return False
 
     def mark_web_initiated_reload(self):
-        self._jwt_data["_web_initiated_reload"] = True
+        self._jwt_data["_web_initiated_reload"] = time.time()
         self._save_jwt()
 
     def reset_to_default(self):

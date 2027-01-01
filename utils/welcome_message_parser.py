@@ -11,11 +11,11 @@
 """
 
 import time
+
+from .session_scope import onebot_account
 from datetime import datetime
 
-from astrbot.api import logger
-from astrbot.core.message.components import Plain
-from astrbot.core.platform.astr_message_event import AstrMessageEvent
+from ..compat_api.astrbot_api.astrbot_api_main import AstrMessageEvent, Plain, logger
 
 
 class WelcomeMessageParser:
@@ -141,6 +141,7 @@ async def _try_get_member_nickname(
         try:
             result = await call_action(
                 "get_group_member_info",
+                self_id=onebot_account(event),
                 group_id=int(group_id) if group_id.isdigit() else group_id,
                 user_id=int(user_id) if user_id.isdigit() else user_id,
             )

@@ -10,7 +10,7 @@
 6. 失败处理和冷却机制
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 
 v1.2.0 更新：
 - 支持其他插件的 on_llm_request 钩子注入（如 emotionai）
@@ -28,7 +28,6 @@ from pathlib import Path
 import json
 
 from astrbot import logger
-from astrbot.core.platform import AstrMessageEvent
 from astrbot.core.star import Context
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.message.components import Plain, At, BaseMessageComponent
@@ -36,7 +35,14 @@ from astrbot.core.provider.entities import ProviderRequest
 from astrbot.api.all import AstrBotMessage, MessageType, MessageMember
 
 from .ai_error_formatter import format_ai_error
-from .message_processor import MessageProcessor  # 🆕 v1.2.3.hotfix.2
+from .session_scope import raw_id, split_key
+from .persona_selection import session_persona
+from .reply_output import clean_text
+from .proactive_session import ProactiveSession
+from .group_policy import group_ids
+from .identity_prompt import IdentityPromptBuilder
+from .group_role_resolver import GroupRoleResolver
+from .ai_fallback import call_ai_with_fallback
 
 # 🆕 v1.2.0: 导入钩子调用相关模块
 from astrbot.core.star.star_handler import EventType
@@ -47,7 +53,6 @@ PLUGIN_CUSTOM_CONTEXTS = "_group_chat_plus_contexts"
 PLUGIN_CUSTOM_SYSTEM_PROMPT = "_group_chat_plus_system_prompt"
 PLUGIN_CUSTOM_PROMPT = "_group_chat_plus_prompt"
 PLUGIN_IMAGE_URLS = "_group_chat_plus_image_urls"
-PLUGIN_FUNC_TOOL = "_group_chat_plus_func_tool"
 PLUGIN_CURRENT_MESSAGE = "_group_chat_plus_current_message"
 # 🆕 v1.2.2-hotfix.1: 存储插件静态系统指令，由 on_llm_request 追加到 system_prompt 末尾
 PLUGIN_CUSTOM_STATIC_INSTRUCTIONS = "_group_chat_plus_static_instructions"
@@ -119,7 +124,9 @@ class ProactiveChatManager:
     _score_revival_bonus: int = 20
     _interaction_score_decay_rate: int = 2
     # 主动对话基础配置
-    _proactive_enabled_groups: list = []
+    _proactive_enabled_groups = frozenset()
+    _group_policy = None
+    _platform_meta = {}
     _proactive_silence_threshold: int = 600
     _proactive_cooldown_duration: int = 1800
     _proactive_max_consecutive_failures: int = 2
@@ -199,6 +206,9 @@ class ProactiveChatManager:
     _judgment_reasoning_start_marker: str = ""
     _judgment_reasoning_end_marker: str = ""
     _decision_ai_provider_id: str = ""
+    # 🆕 备用提供商（冗余/Failover）
+    _decision_ai_fallback_provider_ids: List[str] = []  # 判断型AI共用（读空气#1/预判断#3/频率#5）
+    _proactive_gen_fallback_provider_ids: List[str] = []  # 主动对话生成AI专用（#4）
     # 🔄 共享的AI回复缓存引用（由 main.py 传入，用于重复检测）
     # 格式: {chat_id: [{"content": "回复内容", "timestamp": 时间戳}]}
     # 注意：主动对话和普通对话共享同一个缓存，确保跨模式也能检测重复
@@ -273,7 +283,9 @@ class ProactiveChatManager:
         cls._score_revival_bonus = config["score_revival_bonus"]
         cls._interaction_score_decay_rate = config["interaction_score_decay_rate"]
         # 主动对话基础配置
-        cls._proactive_enabled_groups = config["proactive_enabled_groups"]
+        cls._proactive_enabled_groups = group_ids(config["proactive_enabled_groups"])
+        cls._group_policy = config["group_policy"]
+        cls._platform_meta = config["platform_meta"]
         cls._proactive_silence_threshold = config["proactive_silence_threshold"]
         cls._proactive_cooldown_duration = config["proactive_cooldown_duration"]
         cls._proactive_max_consecutive_failures = config[
@@ -394,6 +406,8 @@ class ProactiveChatManager:
             "judgment_reasoning_end_marker", ""
         )
         cls._decision_ai_provider_id = config.get("decision_ai_provider_id", "")
+        cls._decision_ai_fallback_provider_ids = config.get("decision_ai_fallback_provider_ids", [])
+        cls._proactive_gen_fallback_provider_ids = config.get("proactive_gen_fallback_provider_ids", [])
         # 🔄 获取共享的AI回复缓存引用（与普通对话共享，用于跨模式重复检测）
         if hasattr(plugin_instance, "recent_replies_cache"):
             cls._shared_replies_cache = plugin_instance.recent_replies_cache
@@ -436,6 +450,14 @@ class ProactiveChatManager:
                 f"保存过滤={'启用' if cls._enable_save_content_filter else '禁用'}({len(cls._save_content_filter_rules)}条规则), "
                 f"过滤器={'共享' if hasattr(plugin_instance, 'content_filter') else '独立'}"
             )
+
+        # 🧬 身份提示配置（从 main.py 实例变量传入）
+        cls._enable_identity_prompt = config.get("enable_identity_prompt", False)
+        cls._identity_prompt_ai_targets = config.get("identity_prompt_ai_targets", "all_four")
+        cls._identity_prompt_include_group_info = config.get("identity_prompt_include_group_info", False)
+        cls._identity_prompt_save_to_history = config.get("identity_prompt_save_to_history", False)
+        cls._identity_prompt_save_group_mode = config.get("identity_prompt_save_group_mode", "identity_only")
+        cls._enable_group_role_display = config.get("enable_group_role_display", False)
 
         # 🆕 配置合理性检查：吐槽系统配置（使用已提取的类变量）
         cls._validate_complaint_config_internal()
@@ -873,9 +895,7 @@ class ProactiveChatManager:
             if recent_content and content_clean == recent_content.strip():
                 if cls._debug_mode:
                     logger.warning(
-                        f"🚫 [主动对话-重复检测] 检测到与最近回复重复，将拦截发送\n"
-                        f"  最近回复: {recent_content[:100]}...\n"
-                        f"  当前内容: {content_clean[:100]}..."
+                        f"[主动对话-重复检测] 已拦截与最近回复相同的消息（{len(content_clean)} 字符）"
                     )
                 return True
 
@@ -2187,131 +2207,20 @@ class ProactiveChatManager:
 
     @classmethod
     def is_group_enabled(cls, chat_key: str, config: dict = None) -> bool:
-        """
-        🆕 检查当前群聊是否在白名单中
-
-        Args:
-            chat_key: 群聊唯一标识 (格式: "platform_name:group/private:chat_id" 或 "platform_name_group_chat_id")
-            config: 插件配置（已废弃，保留参数兼容性，实际使用类变量）
-
-        Returns:
-            True=允许主动对话, False=不允许
-        """
-        try:
-            # 获取白名单配置
-
-            enabled_groups = cls._proactive_enabled_groups
-
-            # 白名单为空 = 所有群聊都启用
-            if not enabled_groups or len(enabled_groups) == 0:
-                if cls._debug_mode:
-                    logger.info(
-                        f"[主动对话-白名单检查] chat_key={chat_key}, 白名单为空，允许所有群聊"
-                    )
-                return True
-
-            # 从 chat_key 解析出 chat_id
-            # 支持两种格式：
-            # 1. 冒号格式: "platform_name:group/private:chat_id"
-            # 2. 下划线格式: "platform_name_group_chat_id" 或 "platform_name_private_chat_id"
-            chat_id = None
-            if ":" in chat_key:
-                # 冒号格式
-                parts = chat_key.split(":")
-                if len(parts) >= 3:
-                    chat_id = parts[2]
-                    if cls._debug_mode:
-                        logger.info(
-                            f"[主动对话-白名单检查] 冒号格式解析: chat_key={chat_key}, chat_id={chat_id}"
-                        )
-            elif "_" in chat_key:
-                # 下划线格式: "platform_name_group_chat_id" 或 "platform_name_private_chat_id"
-                # 格式固定为: {platform_name}_{group|private}_{chat_id}
-                # 所以最后一部分就是 chat_id
-                parts = chat_key.split("_")
-                if len(parts) >= 3:
-                    # 确保至少有 platform_name, group/private, chat_id 三部分
-                    chat_id = parts[-1]  # 最后一部分是 chat_id
-                    if cls._debug_mode:
-                        logger.info(
-                            f"[主动对话-白名单检查] 下划线格式解析: chat_key={chat_key}, parts={parts}, chat_id={chat_id}"
-                        )
-                elif len(parts) >= 2:
-                    # 兼容旧格式（虽然不应该出现）
-                    chat_id = parts[-1]
-                    logger.warning(
-                        f"[主动对话-白名单检查] 下划线格式解析异常: chat_key={chat_key}, parts={parts}, 使用最后一部分作为chat_id: {chat_id}"
-                    )
-
-            if chat_id:
-                # 检查是否在白名单中
-                # 支持字符串和数字类型的ID
-                # 先尝试直接匹配
-                if chat_id in enabled_groups:
-                    if cls._debug_mode:
-                        logger.info(
-                            f"[主动对话-白名单检查] ✅ chat_id={chat_id} 在白名单中（直接匹配）"
-                        )
-                    return True
-
-                # 尝试字符串匹配
-                if str(chat_id) in enabled_groups:
-                    if cls._debug_mode:
-                        logger.info(
-                            f"[主动对话-白名单检查] ✅ chat_id={chat_id} 在白名单中（字符串匹配）"
-                        )
-                    return True
-
-                # 尝试数字匹配（如果chat_id是数字）
-                if chat_id.isdigit():
-                    try:
-                        if int(chat_id) in enabled_groups:
-                            if cls._debug_mode:
-                                logger.info(
-                                    f"[主动对话-白名单检查] ✅ chat_id={chat_id} 在白名单中（数字匹配）"
-                                )
-                            return True
-                    except (ValueError, TypeError):
-                        pass
-
-                # 都不匹配，检查白名单中的每个元素
-                # 处理白名单中可能是字符串或数字的情况
-                for group_id in enabled_groups:
-                    if str(group_id) == str(chat_id):
-                        if cls._debug_mode:
-                            logger.info(
-                                f"[主动对话-白名单检查] ✅ chat_id={chat_id} 在白名单中（遍历匹配，group_id={group_id}）"
-                            )
-                        return True
-                    try:
-                        if int(group_id) == int(chat_id):
-                            if cls._debug_mode:
-                                logger.info(
-                                    f"[主动对话-白名单检查] ✅ chat_id={chat_id} 在白名单中（遍历数字匹配，group_id={group_id}）"
-                                )
-                            return True
-                    except (ValueError, TypeError):
-                        continue
-
-                if cls._debug_mode:
-                    logger.info(
-                        f"[主动对话-白名单检查] ❌ chat_id={chat_id} 不在白名单中，白名单={enabled_groups}"
-                    )
-                return False
-
-            # 无法解析 chat_key，默认不启用
-            logger.warning(
-                f"[主动对话-白名单检查] ⚠️ 无法解析 chat_key={chat_key}，默认不启用"
-            )
+        """只向本次加载后收到过真实事件的群发送，不猜测历史会话属于哪个账号。"""
+        platform, kind, local_id = split_key(chat_key)
+        meta = cls._platform_meta.get(chat_key)
+        if kind != "group" or not meta or not cls._group_policy:
             return False
-
-        except Exception as e:
-            logger.error(
-                f"[主动对话-白名单检查] 发生错误: {e}, chat_key={chat_key}",
-                exc_info=True,
-            )
-            # 出错时默认启用（保守策略）
-            return True
+        if meta["platform_name"] != platform or meta["chat_id"] != local_id:
+            return False
+        origin = meta["origin"]
+        if not origin.startswith(str(meta["platform_id"]) + ":GroupMessage:"):
+            return False
+        group = raw_id(local_id)
+        return cls._group_policy.allows(group, origin) and (
+            not cls._proactive_enabled_groups or group in cls._proactive_enabled_groups
+        )
 
     @classmethod
     def should_trigger_proactive_chat(
@@ -2705,146 +2614,6 @@ class ProactiveChatManager:
     # ========== 🆕 v1.2.0 虚拟事件创建 ==========
 
     @classmethod
-    async def _create_virtual_event(
-        cls,
-        context: Context,
-        platform_id: str,
-        chat_id: str,
-        is_private: bool,
-        unified_msg_origin: str,
-    ) -> Optional[AstrMessageEvent]:
-        """
-        创建虚拟的 AstrMessageEvent 对象，用于触发 on_llm_request 钩子
-
-        Args:
-            context: Context 对象
-            platform_id: 平台 ID
-            chat_id: 群聊/私聊 ID
-            is_private: 是否私聊
-            unified_msg_origin: 统一消息来源标识
-
-        Returns:
-            虚拟的 AstrMessageEvent 对象，如果创建失败则返回 None
-        """
-        try:
-            # 尝试获取平台适配器
-            platforms = (
-                context.platform_manager.get_insts()
-                if hasattr(context, "platform_manager")
-                else []
-            )
-
-            # 查找匹配的平台适配器
-            target_adapter = None
-            for platform in platforms:
-                if hasattr(platform, "meta") and platform.meta().id == platform_id:
-                    target_adapter = platform
-                    break
-                elif (
-                    hasattr(platform, "metadata")
-                    and platform.metadata.id == platform_id
-                ):
-                    target_adapter = platform
-                    break
-
-            if not target_adapter:
-                logger.debug(f"[虚拟事件] 未找到平台适配器: {platform_id}")
-                return None
-
-            # 尝试导入 aiocqhttp 相关类
-            try:
-                from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
-                    AiocqhttpMessageEvent,
-                )
-                from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_platform_adapter import (
-                    AiocqhttpAdapter,
-                )
-
-                # 检查是否是 aiocqhttp 适配器
-                if isinstance(target_adapter, AiocqhttpAdapter):
-                    # 创建虚拟消息对象
-                    message_obj = AstrBotMessage()
-                    message_obj.type = (
-                        MessageType.FRIEND_MESSAGE
-                        if is_private
-                        else MessageType.GROUP_MESSAGE
-                    )
-                    message_obj.group_id = chat_id if not is_private else ""
-                    message_obj.sender = MessageMember(
-                        user_id="system", nickname="system"
-                    )
-                    message_obj.message = []
-                    message_obj.message_str = ""
-                    message_obj.raw_message = {}
-                    message_obj.session_id = chat_id
-
-                    # 创建虚拟事件
-                    virtual_event = AiocqhttpMessageEvent(
-                        message_str="",
-                        message_obj=message_obj,
-                        platform_meta=target_adapter.metadata,
-                        session_id=chat_id,
-                        bot=target_adapter.get_client()
-                        if hasattr(target_adapter, "get_client")
-                        else None,
-                    )
-
-                    # 设置 unified_msg_origin
-                    virtual_event.unified_msg_origin = unified_msg_origin
-                    virtual_event.is_wake = True
-
-                    return virtual_event
-
-            except ImportError:
-                pass
-
-            # 如果不是 aiocqhttp，尝试创建通用的虚拟事件
-            # 这里我们创建一个简单的包装类
-            class VirtualMessageEvent:
-                """虚拟消息事件（用于非 aiocqhttp 平台）"""
-
-                def __init__(self):
-                    self.unified_msg_origin = unified_msg_origin
-                    self.session_id = chat_id
-                    self.is_wake = True
-                    self._extras = {}
-                    self._stopped = False
-                    self.plugins_name = None
-
-                def set_extra(self, key: str, value):
-                    self._extras[key] = value
-
-                def get_extra(self, key: str, default=None):
-                    return self._extras.get(key, default)
-
-                def is_stopped(self) -> bool:
-                    return self._stopped
-
-                def stop_event(self):
-                    self._stopped = True
-
-                # —— 兼容其他插件 on_llm_request 钩子可能访问的方法 ——
-                def get_sender_id(self) -> str:
-                    return ""
-
-                def get_sender_name(self) -> str:
-                    return ""
-
-                def get_group_id(self) -> str:
-                    return chat_id if not is_private else ""
-
-                def get_message_str(self) -> str:
-                    return ""
-
-            return VirtualMessageEvent()
-
-        except Exception as e:
-            logger.debug(f"[虚拟事件] 创建失败: {e}")
-            return None
-
-    # ========== 后台任务 ==========
-
-    @classmethod
     async def _background_check_loop(
         cls, context: Context, config_getter, plugin_instance
     ):
@@ -3045,142 +2814,20 @@ class ProactiveChatManager:
 
             # 从 chat_key 解析出基本信息
             # 注意：chat_key中存储的是platform_name（平台类型），但我们需要platform_id（适配器实例ID）
+            if not cls.is_group_enabled(chat_key):
+                return
+            meta = cls._platform_meta[chat_key]
+            platform_id = meta["platform_id"]
+            platform_name_from_key, _, chat_id = split_key(chat_key)
+            platform_display_name = meta["platform_name"]
             is_private = False
-            chat_id = None
-            platform_name_from_key = None  # 从chat_key解析出的平台名称（可能是类型名）
 
-            if ":" in chat_key:
-                parts = chat_key.split(":")
-                if len(parts) < 3:
-                    logger.error(
-                        f"[主动对话触发] 无效的 chat_key (冒号格式): {chat_key}"
-                    )
-                    return
-                platform_name_from_key = parts[0]
-                is_private = parts[1] == "private"
-                chat_id = parts[2]
-            elif "_" in chat_key:
-                parts = chat_key.split("_")
-                if len(parts) < 3:
-                    logger.error(
-                        f"[主动对话触发] 无效的 chat_key (下划线格式): {chat_key}"
-                    )
-                    return
-                # chat_key 格式: {platform_name}_{chat_type}_{chat_id}
-                # 例如: aiocqhttp_group_879646332
-                platform_name_from_key = parts[0]  # 提取平台名称（类型）
-                chat_type = parts[-2]
-                chat_id = parts[-1]
-                is_private = chat_type == "private"
-            else:
-                logger.error(f"[主动对话触发] 无法识别的 chat_key 格式: {chat_key}")
-                return
-
-            # 防御性校验：拒绝空的 chat_id，防止幽灵会话
-            if not chat_id or not str(chat_id).strip():
-                logger.error(
-                    f"[主动对话触发] 解析到无效的 chat_id={chat_id!r} "
-                    f"(chat_key={chat_key!r})，已拒绝以避免幽灵会话"
-                )
-                return
-
-            # ⚠️ 关键修复：获取正确的platform_id用于构造unified_msg_origin
-            # unified_msg_origin需要使用platform_id（适配器实例ID），而不是platform_name（平台类型）
-            platform_id = None
-
-            # 方法1：尝试从context的platform_manager中查找匹配的platform_id
-            try:
-                if hasattr(context, "platform_manager") and hasattr(
-                    context.platform_manager, "platform_insts"
-                ):
-                    # 优先尝试找到与platform_name_from_key匹配的平台实例
-                    for platform_inst in context.platform_manager.platform_insts:
-                        try:
-                            meta = platform_inst.meta()
-                            # 检查平台类型名称是否匹配
-                            if meta.name == platform_name_from_key:
-                                platform_id = meta.id
-                                if cls._debug_mode:
-                                    logger.info(
-                                        f"[主动对话触发] 找到匹配的platform_id: {platform_id} (name: {meta.name})"
-                                    )
-                                break
-                        except Exception:
-                            continue
-
-                    # 如果没找到匹配的，使用第一个平台实例
-                    if not platform_id and context.platform_manager.platform_insts:
-                        platform_id = (
-                            context.platform_manager.platform_insts[0].meta().id
-                        )
-                        logger.warning(
-                            f"[主动对话触发] 未找到匹配的平台，使用第一个: {platform_id}"
-                        )
-            except Exception as e:
-                logger.warning(f"[主动对话触发] 从context获取platform_id失败: {e}")
-
-            # 方法2：如果context方法失败，尝试从历史消息中获取
-            if not platform_id:
-                try:
-                    from .context_manager import ContextManager
-
-                    # 如果platform_name_from_key为空，说明chat_key格式有问题，跳过此群
-                    if not platform_name_from_key:
-                        logger.error(
-                            f"[主动对话触发] chat_key解析失败，无法获取平台名称: {chat_key}"
-                        )
-                        return
-
-                    # 使用platform_name_from_key尝试获取历史消息
-                    temp_history = ContextManager.get_history_messages_by_params(
-                        platform_name=platform_name_from_key,
-                        is_private=is_private,
-                        chat_id=chat_id,
-                        max_messages=1,
-                    )
-                    if temp_history and len(temp_history) > 0:
-                        msg = temp_history[0]
-                        if (
-                            isinstance(msg, AstrBotMessage)
-                            and hasattr(msg, "platform_name")
-                            and msg.platform_name
-                        ):
-                            # 🔧 修复：确保 platform_id 是字符串而不是列表
-                            platform_id_raw = msg.platform_name
-                            if isinstance(platform_id_raw, list):
-                                platform_id = (
-                                    platform_id_raw[0] if platform_id_raw else None
-                                )
-                                logger.warning(
-                                    f"[主动对话触发] platform_name是列表，取第一个元素: {platform_id}"
-                                )
-                            else:
-                                platform_id = platform_id_raw
-                            if cls._debug_mode:
-                                logger.info(
-                                    f"[主动对话触发] 从历史消息中获取platform_id: {platform_id}"
-                                )
-                except Exception as e:
-                    logger.warning(f"[主动对话触发] 从历史消息获取platform_id失败: {e}")
-
-            # 兜底：如果还是获取不到，使用从chat_key解析的值
-            if not platform_id:
-                if not platform_name_from_key:
-                    logger.error(
-                        f"[主动对话触发] 无法获取platform_id，跳过群 {chat_key}"
-                    )
-                    return
-                platform_id = platform_name_from_key
-                logger.warning(
-                    f"[主动对话触发] 使用从chat_key解析的platform_id: {platform_id} (可能需要验证准确性)"
-                )
-
-            # 复用主流程的逻辑，但简化版本
             await cls._process_proactive_chat_simplified(
                 context=context,
                 config=config,
                 plugin_instance=plugin_instance,
                 platform_id=platform_id,  # 🔧 修复：传递platform_id而不是platform_name
+                platform_name=platform_display_name or platform_name_from_key,
                 is_private=is_private,
                 chat_id=chat_id,
                 chat_key=chat_key,
@@ -3190,12 +2837,47 @@ class ProactiveChatManager:
             logger.error(f"[主动对话触发] 群{chat_key} 发生错误: {e}", exc_info=True)
 
     @classmethod
+    async def _resolve_self_name_from_platform(
+        cls,
+        context: Context,
+        platform_id: str,
+        self_id: str,
+    ) -> Optional[str]:
+        """
+        在无 event 的主动对话场景中，通过 context.platform_manager 找到对应
+        platform 实例的 bot 客户端，委托 IdentityPromptBuilder 解析自身名称。
+        """
+        try:
+            pm = getattr(context, "platform_manager", None)
+            if pm is None:
+                return None
+            platform_insts = getattr(pm, "platform_insts", None)
+            if not platform_insts:
+                return None
+            for platform in platform_insts:
+                try:
+                    meta = platform.meta() if hasattr(platform, "meta") else None
+                    pid = str(getattr(meta, "id", "") or "") if meta else ""
+                    if pid != platform_id:
+                        continue
+                    client = platform.get_client() if hasattr(platform, "get_client") else None
+                    if client is None:
+                        continue
+                    return await IdentityPromptBuilder.resolve_self_name_async(bot=client, self_id=self_id)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return None
+
+    @classmethod
     async def _process_proactive_chat_simplified(
         cls,
         context: Context,
         config: dict,
         plugin_instance,
         platform_id: str,  # 🔧 修复：使用platform_id而不是platform_name
+        platform_name: str,
         is_private: bool,
         chat_id: str,
         chat_key: str,
@@ -3215,6 +2897,7 @@ class ProactiveChatManager:
         try:
             # 动态导入
             from .context_manager import ContextManager
+            from . import history_record
             from .message_cleaner import MessageCleaner
             from .memory_injector import MemoryInjector
 
@@ -3223,6 +2906,7 @@ class ProactiveChatManager:
             # ========== 🆕 并发保护：检查普通对话是否正在处理此会话（使用循环等待+锁机制）==========
             # 如果有普通对话正在处理，循环等待直到完成或超时
             # 🔒 使用锁保护检查-标记流程，避免与普通消息处理产生竞态条件
+            _waited_for_normal_flow = False
             if hasattr(plugin_instance, "processing_sessions") and hasattr(
                 plugin_instance, "concurrent_lock"
             ):
@@ -3234,7 +2918,49 @@ class ProactiveChatManager:
                     plugin_instance, "concurrent_wait_interval", 1.0
                 )
 
+                async def _active_wait_window_count() -> int:
+                    """普通回复已通过概率并正在等待窗口时，也视为普通流程占用。"""
+                    try:
+                        windows = getattr(plugin_instance, "_group_wait_windows", {})
+                        if not windows:
+                            return 0
+                        lock = getattr(plugin_instance, "_group_wait_window_lock", None)
+                        if lock is not None:
+                            async with lock:
+                                return sum(
+                                    1
+                                    for key in windows.keys()
+                                    if isinstance(key, tuple)
+                                    and len(key) >= 1
+                                    and str(key[0]) == str(chat_id)
+                                )
+                        return sum(
+                            1
+                            for key in windows.keys()
+                            if isinstance(key, tuple)
+                            and len(key) >= 1
+                            and str(key[0]) == str(chat_id)
+                        )
+                    except Exception as wait_window_err:
+                        logger.warning(
+                            f"[主动对话-并发保护] 检查等待窗口占用失败（降级：按无窗口继续）: {wait_window_err}"
+                        )
+                        return 0
+
+                def _register_proactive_owner_locked():
+                    if hasattr(plugin_instance, "proactive_processing_sessions"):
+                        plugin_instance.proactive_processing_sessions[
+                            chat_id
+                        ] = time.time()
+                    if hasattr(plugin_instance, "_chat_flow_owners"):
+                        plugin_instance._chat_flow_owners[chat_id] = {
+                            "owner": "proactive",
+                            "processing_id": f"proactive_{chat_id}_{int(time.time() * 1000)}",
+                            "started_at": time.time(),
+                        }
+
                 for loop_count in range(max_wait_loops):
+                    active_wait_windows = await _active_wait_window_count()
                     # 🔒 获取锁进行原子性检查和标记
                     async with plugin_instance.concurrent_lock:
                         flow_owner = getattr(
@@ -3247,35 +2973,52 @@ class ProactiveChatManager:
                             for msg_id, cid in plugin_instance.processing_sessions.items()
                             if cid == chat_id
                         ]
+                        normal_intents_in_chat = [
+                            msg_id
+                            for msg_id, cid in getattr(
+                                plugin_instance, "_normal_flow_intent_sessions", {}
+                            ).items()
+                            if cid == chat_id
+                        ]
 
-                        if not processing_in_chat and not flow_owner_busy:
+                        if (
+                            not processing_in_chat
+                            and not normal_intents_in_chat
+                            and not flow_owner_busy
+                            and active_wait_windows <= 0
+                        ):
                             # 没有普通对话在处理，立即标记主动对话并退出
-                            if hasattr(
-                                plugin_instance, "proactive_processing_sessions"
-                            ):
-                                plugin_instance.proactive_processing_sessions[
-                                    chat_id
-                                ] = time.time()
-                            if hasattr(plugin_instance, "_chat_flow_owners"):
-                                plugin_instance._chat_flow_owners[chat_id] = {
-                                    "owner": "proactive",
-                                    "processing_id": f"proactive_{chat_id}_{int(time.time() * 1000)}",
-                                    "started_at": time.time(),
-                                }
-                                if debug_mode:
-                                    logger.info(
-                                        f"🔒 [主动对话-并发保护] 已注册会话 {chat_id} 的 flow owner=proactive"
-                                    )
+                            _register_proactive_owner_locked()
                             if debug_mode:
+                                logger.info(
+                                    f"🔒 [主动对话-并发保护] 已注册会话 {chat_id} 的 flow owner=proactive"
+                                )
                                 logger.info(
                                     f"🔒 [主动对话-并发保护] 已标记会话 {chat_id} 为主动对话处理中"
                                 )
                             break
 
                     # 🔓 释放锁后再进行等待（避免阻塞其他消息）
+                    _waited_for_normal_flow = True
                     if loop_count == 0:
+                        busy_parts = []
+                        if processing_in_chat:
+                            busy_parts.append(f"{len(processing_in_chat)} 条普通消息")
+                        if normal_intents_in_chat:
+                            busy_parts.append(
+                                f"{len(normal_intents_in_chat)} 条普通流程意图"
+                            )
+                        if active_wait_windows:
+                            busy_parts.append(f"{active_wait_windows} 个等待窗口")
+                        if flow_owner_busy:
+                            owner_name = (
+                                flow_owner.get("owner", "unknown")
+                                if isinstance(flow_owner, dict)
+                                else "unknown"
+                            )
+                            busy_parts.append(f"owner={owner_name}")
                         logger.info(
-                            f"🔒 [主动对话-并发保护] 会话 {chat_id} 有 {len(processing_in_chat)} 条普通消息正在处理中，"
+                            f"🔒 [主动对话-并发保护] 会话 {chat_id} 正忙（{', '.join(busy_parts) or '未知占用'}），"
                             f"开始等待（最多 {max_wait_loops} 次，每次 {wait_interval} 秒）..."
                         )
 
@@ -3286,25 +3029,82 @@ class ProactiveChatManager:
                             f"  [主动对话-并发等待] 第 {loop_count + 1}/{max_wait_loops} 次检测..."
                         )
                 else:
-                    # 循环结束仍有消息在处理，跳过本次主动对话
+                    # 循环结束后再做一次最终检查：若已经释放，则注册主动 owner；否则跳过本次主动对话。
+                    active_wait_windows = await _active_wait_window_count()
                     async with plugin_instance.concurrent_lock:
+                        flow_owner = getattr(
+                            plugin_instance, "_chat_flow_owners", {}
+                        ).get(chat_id)
+                        flow_owner_busy = bool(flow_owner)
                         still_processing = [
                             msg_id
                             for msg_id, cid in plugin_instance.processing_sessions.items()
                             if cid == chat_id
                         ]
-                    if still_processing:
-                        logger.warning(
-                            f"⚠️ [主动对话-并发保护] 等待 {max_wait_loops * wait_interval:.1f} 秒后仍有 "
-                            f"{len(still_processing)} 条普通消息在处理，跳过本次主动对话触发"
-                        )
-                        return
+                        still_intents = [
+                            msg_id
+                            for msg_id, cid in getattr(
+                                plugin_instance, "_normal_flow_intent_sessions", {}
+                            ).items()
+                            if cid == chat_id
+                        ]
+                        if (
+                            not still_processing
+                            and not still_intents
+                            and not flow_owner_busy
+                            and active_wait_windows <= 0
+                        ):
+                            _register_proactive_owner_locked()
+                            if debug_mode:
+                                logger.info(
+                                    f"🔒 [主动对话-并发保护] 等待结束后已注册会话 {chat_id} 的 flow owner=proactive"
+                                )
+                        else:
+                            busy_parts = []
+                            if still_processing:
+                                busy_parts.append(f"{len(still_processing)} 条普通消息")
+                            if still_intents:
+                                busy_parts.append(
+                                    f"{len(still_intents)} 条普通流程意图"
+                                )
+                            if active_wait_windows:
+                                busy_parts.append(f"{active_wait_windows} 个等待窗口")
+                            if flow_owner_busy:
+                                owner_name = (
+                                    flow_owner.get("owner", "unknown")
+                                    if isinstance(flow_owner, dict)
+                                    else "unknown"
+                                )
+                                busy_parts.append(f"owner={owner_name}")
+                            logger.warning(
+                                f"⚠️ [主动对话-并发保护] 等待 {max_wait_loops * wait_interval:.1f} 秒后会话仍忙"
+                                f"（{', '.join(busy_parts) or '未知占用'}），跳过本次主动对话触发"
+                            )
+                            return
             elif hasattr(plugin_instance, "proactive_processing_sessions"):
                 # 兜底：如果没有 concurrent_lock（旧版本），直接标记（不安全但保持兼容）
                 plugin_instance.proactive_processing_sessions[chat_id] = time.time()
                 if debug_mode:
                     logger.info(
                         "⚠️ [主动对话-并发保护] concurrent_lock 不存在，使用兜底标记（不安全）"
+                    )
+
+            if _waited_for_normal_flow:
+                should_still_trigger, recheck_reason = cls.should_trigger_proactive_chat(
+                    chat_key, config
+                )
+                if not should_still_trigger:
+                    if "未通过概率筛选" in recheck_reason:
+                        state = cls.get_chat_state(chat_key)
+                        state["last_bot_reply_time"] = time.time()
+                    logger.info(
+                        f"[主动对话-并发保护] 等待普通流程结束后重新判断未通过，"
+                        f"跳过本轮主动对话：{recheck_reason}"
+                    )
+                    return
+                if debug_mode:
+                    logger.info(
+                        f"[主动对话-并发保护] 等待普通流程结束后重新判断通过：{recheck_reason}"
                     )
 
             # ========== 步骤1: 构造系统提示词 ==========
@@ -3319,6 +3119,7 @@ class ProactiveChatManager:
 
 🔍 **【上下文说明】** 🔍：
 - 历史上下文已按时间顺序排列，包括你回复过的、以及其他人之间的对话
+- 每条消息都用大括号 {{ }} 包裹以明确边界（{{ 独占一行表示消息开始，}} 独占一行表示消息结束），大括号内即为单条消息的完整内容。
 - 标有 **【📦近期未回复】** 的条目是用户发送但你当时未予回复的消息，可作为了解近期话题的参考
 - 如果有近期未回复消息，你可以选择自然地回应这些话题，或发起全新话题，取决于你的判断
 - **真正读懂上下文，不要走马观花**：
@@ -3382,6 +3183,7 @@ class ProactiveChatManager:
 - 可以回应最近缓存消息中的提问或话题（如果有的话）
 
 特殊标记说明：
+- 上下文中的每条消息都被大括号 {{ }} 包裹以明确消息边界。
 - 历史消息中的[表情包图片]标记表示那些图片是表情包/贴纸，不是普通照片。理解其传达的情绪即可，不要描述图片内容，也不要在发言中提及"表情包"标记本身。
 - 如果历史中出现"[转发消息]"，那是用户分享的 QQ / OneBot 合并转发消息；系统可能已经把其中可展开的嵌套转发整理进同一段文本里，理解内容即可，不要主动提起"之前那条转发消息"。
 - 历史中你的回复末尾可能带有"[追加消息上下文]"标记，表示那次回复时你已参考了紧随其后保存的追加消息，
@@ -3536,7 +3338,7 @@ class ProactiveChatManager:
                         candidate_pool_size = len(rank_weights)
 
                         # 获取高注意力用户列表（数量由权重配置决定）
-                        attention_platform_name = platform_id
+                        attention_platform_name = platform_name or platform_id
                         top_users = await AttentionManager.get_top_attention_users(
                             platform_name=attention_platform_name,
                             is_private=is_private,
@@ -3782,31 +3584,22 @@ class ProactiveChatManager:
                 )
 
             history_messages = []
-            platform_name = platform_id
-            self_id = ""
-            if hasattr(context, "get_self_id"):
-                try:
-                    self_id = context.get_self_id() or ""
-                except Exception:
-                    self_id = ""
-
-            # 🔧 修复：确保 platform_id 是字符串类型（防御性编程）
-            if isinstance(platform_id, list):
-                platform_id = platform_id[0] if platform_id else "unknown"
-                logger.warning(
-                    f"[主动对话] platform_id是列表类型，已转换为字符串: {platform_id}"
-                )
-            elif not isinstance(platform_id, str):
-                platform_id = str(platform_id) if platform_id else "unknown"
-                logger.warning(
-                    f"[主动对话] platform_id类型异常({type(platform_id)})，已转换为字符串: {platform_id}"
-                )
-
-            # 🔧 修复：使用platform_id构造unified_msg_origin，与普通流程保持一致
-            # unified_msg_origin格式：{platform_id}:{MessageType}:{chat_id}
-            # 这与AstrBot框架中event.unified_msg_origin的格式完全一致
-            message_type_str = "FriendMessage" if is_private else "GroupMessage"
-            unified_msg_origin = f"{platform_id}:{message_type_str}:{chat_id}"
+            storage_platform_name = platform_name or platform_id
+            if not cls.is_group_enabled(chat_key):
+                return
+            route = cls._platform_meta[chat_key]
+            if route["platform_id"] != platform_id:
+                return
+            self_id = route["self_id"]
+            unified_msg_origin = route["origin"]
+            target = ProactiveSession(
+                platform_name, platform_id, raw_id(chat_id), self_id, unified_msg_origin
+            )
+            try:
+                virtual_event = target.create_event(context)
+            except Exception as exc:
+                logger.warning(f"[主动对话] 无法确认原平台会话，跳过本次触发（{type(exc).__name__}）")
+                return
 
             # 关键日志：显示构造的 unified_msg_origin，用于排查记忆获取问题
             logger.info(
@@ -3817,541 +3610,79 @@ class ProactiveChatManager:
                 f"  is_private: {is_private}"
             )
 
-            # 尝试从官方对话系统提取历史（与主动回复逻辑一致）
-            try:
-                cm = context.conversation_manager
-                if cm:
-                    # 获取当前对话ID
-                    curr_cid = await cm.get_curr_conversation_id(unified_msg_origin)
-                    if curr_cid:
-                        # 获取对话对象
-                        conversation = await cm.get_conversation(
-                            unified_msg_origin=unified_msg_origin,
-                            conversation_id=curr_cid,
-                        )
-                        if conversation and conversation.history:
-                            # 解析官方对话系统的历史记录
-                            try:
-                                official_history = json.loads(conversation.history)
-                                if debug_mode:
-                                    logger.info(
-                                        f"[主动对话] 从官方对话系统获取到 {len(official_history)} 条历史记录"
-                                    )
-
-                                # 🔧 修复：过滤掉人设预设对话（begin_dialogs）
-                                # conversation.history 存储了完整的 LLM 对话记录，
-                                # 开头部分包含人设的预设对话示例（begin_dialogs）。
-                                # 如果不过滤，这些预设对话会被当作真实历史消息，
-                                # 经过 format_context_for_ai() 后添加时间戳和发送者前缀，
-                                # 导致 AI 看到类似 "[时间] 用户(ID:user): <预设内容>" 的假历史。
-                                try:
-                                    persona_for_filter = await context.persona_manager.get_default_persona_v3(
-                                        unified_msg_origin
-                                    )
-                                    begin_dialogs_to_filter = persona_for_filter.get(
-                                        "_begin_dialogs_processed", []
-                                    )
-                                    if begin_dialogs_to_filter and len(
-                                        official_history
-                                    ) >= len(begin_dialogs_to_filter):
-                                        # 检查历史记录开头是否与 begin_dialogs 匹配
-                                        match = True
-                                        for i, bd in enumerate(begin_dialogs_to_filter):
-                                            hist_entry = official_history[i]
-                                            if (
-                                                not isinstance(hist_entry, dict)
-                                                or hist_entry.get("role")
-                                                != bd.get("role")
-                                                or hist_entry.get("content")
-                                                != bd.get("content")
-                                            ):
-                                                match = False
-                                                break
-                                        if match:
-                                            skip_count = len(begin_dialogs_to_filter)
-                                            official_history = official_history[
-                                                skip_count:
-                                            ]
-                                            logger.info(
-                                                f"[主动对话] 已过滤 {skip_count} 条人设预设对话（begin_dialogs）"
-                                            )
-                                except Exception as e:
-                                    if debug_mode:
-                                        logger.warning(
-                                            f"[主动对话] 过滤 begin_dialogs 失败: {e}，继续使用原始历史"
-                                        )
-
-                                # 🆕 优化：在转换前先截断，防止内存溢出
-                                # 硬上限保护：即使配置为-1，也限制最大500条
-                                HARD_LIMIT = 500
-                                if max_context == -1:
-                                    effective_limit = HARD_LIMIT
-                                elif max_context == 0:
-                                    effective_limit = 0
-                                else:
-                                    # 预留一些空间给缓存消息合并
-                                    effective_limit = min(max_context + 50, HARD_LIMIT)
-
-                                if len(official_history) > effective_limit:
-                                    original_count = len(official_history)
-                                    official_history = official_history[
-                                        -effective_limit:
-                                    ]
-                                    if debug_mode:
-                                        logger.info(
-                                            f"[主动对话] 官方历史在转换前截断: {original_count} -> {len(official_history)} 条"
-                                        )
-
-                                # 🔧 修复：提前获取真实的bot ID，用于正确标记AI的历史回复
-                                # 这样在格式化上下文时才能识别出哪些是bot的回复，添加"禁止重复"标记
-                                real_bot_id = ""
-                                try:
-                                    if hasattr(context, "get_self_id"):
-                                        real_bot_id = context.get_self_id()
-                                except Exception:
-                                    pass
-                                # 如果无法获取真实ID，使用"bot"作为后备方案
-                                if not real_bot_id:
-                                    real_bot_id = "bot"
-
-                                # 将官方历史转换为AstrBotMessage格式（用于格式化上下文）
-                                # 只提取用户消息和AI回复，转换为AstrBotMessage对象
-                                for idx, msg in enumerate(official_history):
-                                    if (
-                                        isinstance(msg, dict)
-                                        and "role" in msg
-                                        and "content" in msg
-                                    ):
-                                        msg_obj = AstrBotMessage()
-                                        msg_obj.message_str = (
-                                            ContextManager._content_to_safe_text(
-                                                msg.get("content")
-                                            )
-                                        )
-                                        msg_obj.platform_name = (
-                                            platform_id  # 🔧 修复：使用platform_id
-                                        )
-                                        # 🔧 修复：尝试从消息中获取真实时间戳，如果没有则使用索引模拟时间顺序
-                                        # 这样可以保证消息的时间顺序，避免所有消息都是当前时间
-                                        if "timestamp" in msg and msg["timestamp"]:
-                                            msg_obj.timestamp = msg["timestamp"]
-                                        else:
-                                            # 使用当前时间减去索引，确保时间递增
-                                            msg_obj.timestamp = (
-                                                int(time.time())
-                                                - (len(official_history) - idx) * 60
-                                            )
-
-                                        msg_obj.type = (
-                                            MessageType.GROUP_MESSAGE
-                                            if not is_private
-                                            else MessageType.FRIEND_MESSAGE
-                                        )
-                                        if not is_private:
-                                            msg_obj.group_id = chat_id
-                                        msg_obj.session_id = chat_id
-
-                                        # 根据role设置发送者信息
-                                        if msg["role"] == "assistant":
-                                            # AI的回复
-                                            # 🔧 修复：使用真实的bot ID，而不是硬编码"bot"
-                                            # 这样在format_context_for_ai中才能正确识别bot的回复，添加"禁止重复"标记
-                                            msg_obj.sender = MessageMember(
-                                                user_id=real_bot_id, nickname="AI"
-                                            )
-                                            # 同时设置self_id，确保能被正确识别
-                                            msg_obj.self_id = real_bot_id
-                                        else:
-                                            # 用户消息
-                                            msg_obj.sender = MessageMember(
-                                                user_id="user", nickname="用户"
-                                            )
-
-                                        history_messages.append(msg_obj)
-
-                                # 🔧 修复：按历史截止时间戳过滤，丢弃插件重置之前的旧消息
-                                _cutoff_ts = ContextManager.get_history_cutoff(chat_id)
-                                if _cutoff_ts > 0 and history_messages:
-                                    _before = len(history_messages)
-                                    history_messages = [
-                                        _m
-                                        for _m in history_messages
-                                        if (getattr(_m, "timestamp", 0) or 0)
-                                        >= _cutoff_ts
-                                    ]
-                                    _filtered = _before - len(history_messages)
-                                    if _filtered > 0:
-                                        logger.info(
-                                            f"[主动对话] 历史截止过滤: 丢弃 {_filtered} 条旧消息 "
-                                            f"(cutoff={_cutoff_ts}, chat_id={chat_id})"
-                                        )
-
-                                if debug_mode:
-                                    logger.info(
-                                        f"[主动对话] 已转换 {len(history_messages)} 条历史消息为AstrBotMessage格式"
-                                    )
-
-                            except (json.JSONDecodeError, TypeError) as parse_err:
-                                logger.warning(
-                                    f"[主动对话] 解析官方历史记录失败: {parse_err}"
-                                )
-                    else:
-                        if debug_mode:
-                            logger.info(
-                                f"[主动对话] 官方对话系统没有对话记录（对话ID: {curr_cid}）"
-                            )
-            except Exception as e:
-                logger.warning(f"[主动对话] 从官方对话系统提取历史失败: {e}")
-                if debug_mode:
-                    logger.info(f"[主动对话] 错误详情: {e}", exc_info=True)
-
-            # 🆕 v1.2.3.hotfix.2: 始终准备缓存消息（无论官方存储是否有历史），
-            # 确保后续上下文拼接不会遗漏被过滤掉但缓存了的消息。
-            cached_astrbot_messages_for_fallback = []
-            cached_messages_raw_for_merge = []  # 保留原始 dict，供后续去重合并使用
-            if (
-                hasattr(plugin_instance, "pending_messages_cache")
-                and chat_id in plugin_instance.pending_messages_cache
-                and len(plugin_instance.pending_messages_cache[chat_id]) > 0
-            ):
-                # 🔧 修复：过滤过期的缓存消息，避免使用已过期但未清理的消息
-                cached_messages_raw = cls.filter_expired_cached_messages(
-                    plugin_instance.pending_messages_cache[chat_id]
-                )
-                # 过滤掉窗口缓冲消息（主动对话只关注普通缓存）
-                cached_messages_raw = [
-                    msg
-                    for msg in cached_messages_raw
-                    if not (isinstance(msg, dict) and msg.get("window_buffered", False))
-                ]
-                for cached_msg in cached_messages_raw:
-                    # 保存原始 dict（供去重合并）
-                    if isinstance(cached_msg, dict):
-                        cached_messages_raw_for_merge.append(cached_msg)
-                    # 同时构建 AstrBotMessage（供 fallback API 和直接追加）
-                    if isinstance(cached_msg, dict):
-                        try:
-                            msg_obj = AstrBotMessage()
-                            msg_obj.message_str = (
-                                MessageProcessor.format_message_for_context_display(
-                                    ContextManager._content_to_safe_text(
-                                        cached_msg.get("content", "")
-                                    ),
-                                    cached_msg.get("mention_info"),
-                                    cached_msg.get("is_at_all_message", False),
-                                    cached_msg.get("persistent_poke_event_text", ""),
-                                )
-                            )
-                            msg_obj.platform_name = platform_name
-                            msg_obj.timestamp = cached_msg.get(
-                                "message_timestamp"
-                            ) or cached_msg.get("timestamp", time.time())
-                            msg_obj.type = (
-                                MessageType.FRIEND_MESSAGE
-                                if is_private
-                                else MessageType.GROUP_MESSAGE
-                            )
-                            if not is_private:
-                                msg_obj.group_id = chat_id
-                            msg_obj.self_id = self_id
-                            msg_obj.session_id = chat_id
-                            msg_obj.message_id = (
-                                f"cached_{cached_msg.get('timestamp', time.time())}"
-                            )
-                            sender_id = cached_msg.get("sender_id", "")
-                            sender_name = cached_msg.get("sender_name", "未知用户")
-                            if sender_id:
-                                msg_obj.sender = MessageMember(
-                                    user_id=sender_id, nickname=sender_name
-                                )
-                            cached_astrbot_messages_for_fallback.append(msg_obj)
-                        except Exception as e:
-                            logger.warning(f"[主动对话] 转换缓存消息失败: {e}")
-                    elif isinstance(cached_msg, AstrBotMessage):
-                        cached_astrbot_messages_for_fallback.append(cached_msg)
-
-            # 如果从官方对话系统获取不到历史，尝试从自定义存储获取（作为fallback）
-            # 但如果配置为0，则不获取任何历史
-            if not history_messages and not (
-                isinstance(max_context, int) and max_context == 0
-            ):
-                if debug_mode:
-                    logger.info("[主动对话] 官方对话系统无历史，尝试从自定义存储获取")
-
-                # 🆕 v1.2.0: 使用新的统一方法获取历史消息（优先官方存储，回退自定义存储）
-                # cached_astrbot_messages_for_fallback 已在上方统一准备
-
-                # 使用新的统一方法获取历史消息
-                history_messages = await ContextManager.get_history_messages_by_params_with_fallback(
-                    platform_name=platform_id,  # 🔧 修复：使用platform_id作为platform_name
-                    platform_id=platform_id,
-                    is_private=is_private,
-                    chat_id=chat_id,
-                    bot_id=self_id,
-                    max_messages=max_context,
-                    context=context,
-                    cached_messages=cached_astrbot_messages_for_fallback,
-                )
-
-                if debug_mode:
-                    logger.info(
-                        f"[主动对话] 使用统一方法获取到 {len(history_messages)} 条历史消息"
-                    )
-
-                # 如果获取不到历史消息，尝试从所有可用平台中查找（兼容性代码）
-                if not history_messages or len(history_messages) == 0:
-                    if debug_mode:
-                        logger.info(
-                            f"[主动对话] 使用platform_id={platform_id}未获取到历史消息，尝试从所有平台查找"
-                        )
-
-                    # 获取所有可用平台
-                    available_platforms = []
-                    try:
-                        if hasattr(context, "platform_manager") and hasattr(
-                            context.platform_manager, "platform_insts"
-                        ):
-                            for platform in context.platform_manager.platform_insts:
-                                platform_inst_id = (
-                                    platform.meta().id
-                                    if hasattr(platform, "meta")
-                                    else "unknown"
-                                )
-                                available_platforms.append(platform_inst_id)
-                    except Exception as e:
-                        logger.warning(f"[主动对话] 获取可用平台列表失败: {e}")
-
-                    # 尝试每个平台获取历史消息
-                    for test_platform in available_platforms:
-                        if test_platform == platform_id:
-                            continue  # 已经试过了
-                        try:
-                            test_history = await ContextManager.get_history_messages_by_params_with_fallback(
-                                platform_name=test_platform,
-                                platform_id=test_platform,
-                                is_private=is_private,
-                                chat_id=chat_id,
-                                bot_id=self_id,
-                                max_messages=max_context,
-                                context=context,
-                                cached_messages=cached_astrbot_messages_for_fallback,
-                            )
-                            if test_history and len(test_history) > 0:
-                                # 找到了历史消息，更新platform_name
-                                platform_name = test_platform
-                                history_messages = test_history
-                                if cls._debug_mode:
-                                    logger.info(
-                                        f"[主动对话] 从平台 {test_platform} 获取到历史消息，更新platform_name"
-                                    )
-                                break
-                        except Exception as e:
-                            if debug_mode:
-                                logger.info(
-                                    f"[主动对话] 尝试平台 {test_platform} 获取历史消息失败: {e}"
-                                )
-                            continue
-
-            # 🆕 v1.2.3.hotfix.2: 合并缓存消息到历史上下文
-            # 缓存消息已在上面统一准备（cached_astrbot_messages_for_fallback），
-            # 无论官方存储是否有历史都需要合并，避免遗漏被过滤掉的消息。
-            cached_messages_to_merge = []
-
-            # 构建历史消息去重集合
-            history_contents = set()
-            if history_messages:
-                for msg in history_messages:
-                    if isinstance(msg, AstrBotMessage) and hasattr(msg, "message_str"):
-                        content = msg.message_str
-                        history_contents.add(content)
-                        if ":" in content and len(content) > 20:
-                            parts = content.split(":", 2)
-                            if len(parts) >= 3:
-                                raw_content = parts[2].strip()
-                                if raw_content:
-                                    history_contents.add(raw_content)
-                    elif isinstance(msg, dict) and "content" in msg:
-                        history_contents.add(
-                            ContextManager._make_content_hashable(msg["content"])
-                        )
-
-                # 检查缓存消息是否已在历史中（去重，使用原始 dict 列表）
-                for cached_msg in cached_messages_raw_for_merge:
-                    if isinstance(cached_msg, dict) and "content" in cached_msg:
-                        cached_content = ContextManager._content_to_safe_text(
-                            cached_msg.get("content", "")
-                        ).strip()
-                        if cached_content:
-                            # 检查是否重复
-                            if (
-                                ContextManager._make_content_hashable(
-                                    cached_msg.get("content", "")
-                                )
-                                not in history_contents
-                            ):
-                                cached_messages_to_merge.append(cached_msg)
-                            elif debug_mode:
-                                logger.info(
-                                    f"[主动对话] 跳过重复的缓存消息: {cached_content[:50]}..."
-                                )
-            elif cached_messages_raw_for_merge:
-                # 如果没有历史消息，所有缓存消息都需要合并
-                cached_messages_to_merge = cached_messages_raw_for_merge
-
-            if debug_mode and cached_messages_to_merge:
-                logger.info(
-                    f"[主动对话] 将合并 {len(cached_messages_to_merge)} 条缓存消息到历史上下文"
-                )
-
-            # 转换缓存消息为 AstrBotMessage 对象并追加到历史
-            if cached_messages_to_merge:
-                if history_messages is None:
-                    history_messages = []
-
-                # 获取 self_id（使用局部变量 _merge_self_id 避免覆盖外部 self_id）
-                _merge_self_id = None
-                if history_messages:
-                    for msg in history_messages:
-                        if (
-                            isinstance(msg, AstrBotMessage)
-                            and hasattr(msg, "self_id")
-                            and msg.self_id
-                        ):
-                            _merge_self_id = msg.self_id
-                            break
-
-                for cached_msg in cached_messages_to_merge:
-                    if isinstance(cached_msg, dict):
-                        try:
-                            msg_obj = AstrBotMessage()
-                            msg_obj.message_str = (
-                                MessageProcessor.format_message_for_context_display(
-                                    ContextManager._content_to_safe_text(
-                                        cached_msg.get("content", "")
-                                    ),
-                                    cached_msg.get("mention_info"),
-                                    cached_msg.get("is_at_all_message", False),
-                                    cached_msg.get("persistent_poke_event_text", ""),
-                                )
-                            )
-                            msg_obj.platform_name = (
-                                platform_id  # 🔧 修复：使用platform_id
-                            )
-                            msg_obj.timestamp = cached_msg.get("timestamp", time.time())
-                            msg_obj.type = (
-                                MessageType.GROUP_MESSAGE
-                                if not is_private
-                                else MessageType.FRIEND_MESSAGE
-                            )
-                            if not is_private:
-                                msg_obj.group_id = chat_id
-                            msg_obj.self_id = _merge_self_id or ""
-                            msg_obj.session_id = chat_id
-                            msg_obj.message_id = (
-                                f"cached_{cached_msg.get('timestamp', time.time())}"
-                            )
-
-                            sender_id = cached_msg.get("sender_id", "")
-                            sender_name = cached_msg.get("sender_name", "未知用户")
-                            if sender_id:
-                                msg_obj.sender = MessageMember(
-                                    user_id=sender_id, nickname=sender_name
-                                )
-
-                            history_messages.append(msg_obj)
-                        except Exception as e:
-                            logger.warning(
-                                f"[主动对话] 转换缓存消息失败: {e}，跳过该消息"
-                            )
-
-                logger.info(
-                    f"[主动对话] ✅ 已合并 {len(cached_messages_to_merge)} 条缓存消息到历史上下文"
-                )
-
-            # 🆕 优化：合并后按时间戳排序（确保时间线连续）
-            # 这样可以形成完整的时间线，避免上下文跳跃
-            if history_messages and len(history_messages) > 0:
-                # 按时间戳排序
-                history_messages.sort(
-                    key=lambda msg: (
-                        msg.timestamp
-                        if hasattr(msg, "timestamp") and msg.timestamp
-                        else 0
-                    )
-                )
-                if debug_mode:
-                    logger.info(
-                        f"[主动对话] 已按时间戳排序，形成完整上下文时间线（共 {len(history_messages)} 条）"
-                    )
-
-            # 🆕 优化：应用上下文限制 - 智能截断策略
-            # 🔧 修复：统一按时间排序后删除最早的消息，不区分缓存或历史
-            # 这样可以保证时间连续性，避免上下文割裂
-            # max_context == -1: 不限制，保留所有
-            # max_context == 0: 已在获取阶段处理，这里不应有消息
-            # max_context > 0: 限制为指定数量
-            if (
-                history_messages
-                and isinstance(max_context, int)
-                and max_context > 0
-                and len(history_messages) > max_context
-            ):
-                before_cnt = len(history_messages)
-
-                # 统一策略：删除最早的消息，只保留最新的 max_context 条
-                # 由于消息已经按时间戳排序，直接截取末尾即可
-                history_messages = history_messages[-max_context:]
-
-                if debug_mode:
-                    removed_cnt = before_cnt - len(history_messages)
-                    logger.info(
-                        f"[主动对话] 智能截断: {before_cnt} -> {len(history_messages)} "
-                        f"(按时间顺序删除最早的 {removed_cnt} 条消息，保留最新的 {max_context} 条)"
-                    )
-            elif debug_mode:
-                if isinstance(max_context, int) and max_context == -1:
-                    logger.info("[主动对话] 配置为-1，不限制上下文数量")
-                elif isinstance(max_context, int) and max_context == 0:
-                    logger.info("[主动对话] 配置为0，无历史上下文")
-                else:
-                    logger.info(
-                        f"[主动对话] 未触发上下文限制（当前 {len(history_messages) if history_messages else 0} 条，限制 {max_context} 条）"
-                    )
-
-            # ========== 步骤3: 格式化上下文 ==========
+            # 与普通回复共用历史读取、缓存去重、会话重置及开场预设过滤。
+            # 机器人身份始终来自触发本次主动对话的实际平台实例，不能从旧消息推断。
+            pending = getattr(plugin_instance, "pending_messages_cache", {}).get(chat_id, [])
+            pending_snapshot = [
+                item for item in cls.filter_expired_cached_messages(pending)
+                if not (isinstance(item, dict) and item.get("window_buffered"))
+            ]
+            cached = ContextManager.cached_to_messages(
+                pending_snapshot, storage_platform_name, is_private, chat_id, self_id
+            )
+            history_messages = await ContextManager.get_history_messages_by_params_with_fallback(
+                platform_name=storage_platform_name,
+                platform_id=platform_id,
+                is_private=is_private,
+                chat_id=chat_id,
+                bot_id=self_id,
+                max_messages=max_context,
+                context=context,
+                cached_messages=cached,
+                unified_msg_origin=unified_msg_origin,
+            )
             if debug_mode:
-                logger.info("[主动对话-步骤3] 格式化上下文")
+                logger.info(f"[主动对话] 获取历史 {len(history_messages)} 条")
 
-            # 获取 self_id
-            self_id = ""
-            if history_messages:
-                for msg in history_messages:
-                    if (
-                        isinstance(msg, AstrBotMessage)
-                        and hasattr(msg, "self_id")
-                        and msg.self_id
-                    ):
-                        self_id = msg.self_id
-                        break
+            # 🔧 提前解析 bot 自身名称（避免后续多处重复调用 get_login_info）
+            _resolved_self_name = await cls._resolve_self_name_from_platform(context, platform_id, self_id)
 
-            if not self_id and hasattr(context, "get_self_id"):
-                try:
-                    self_id = context.get_self_id()
-                except Exception:
-                    pass
-
-            # 格式化上下文（复用主流程）
-            # 获取窗口缓冲消息
-            window_buffered_msgs = []
-            if hasattr(plugin_instance, "cache_manager"):
-                try:
-                    window_buffered_msgs = (
-                        plugin_instance.cache_manager.get_window_buffered_messages(
-                            chat_id
-                        )
-                    )
-                except Exception:
-                    pass
+            # ── 身份提示：构建主动对话AI身份信息（预判断 + 生成共用） ──
+            _proactive_id_block = ""
+            if cls._enable_identity_prompt:
+                _id_targets = cls._identity_prompt_ai_targets
+                _inc_group = cls._identity_prompt_include_group_info
+                _self_name_p = _resolved_self_name
+                _self_id_p = str(self_id or "")
+                _gname_p = None
+                _gid_p = raw_id(chat_id)
+                if _inc_group:
+                    # 从 message_obj.group 获取群名（如果可用）
+                    try:
+                        if plugin_instance and hasattr(plugin_instance, "_cached_group_names"):
+                            _cached = getattr(plugin_instance, "_cached_group_names", {})
+                            _gname_p = _cached.get(chat_key) or None
+                    except Exception:
+                        pass
+                # 🆕 解析 bot 自身的群角色（主动对话，无 event 时依赖缓存）
+                _proactive_role = ""
+                if cls._enable_group_role_display:
+                    try:
+                        if _gid_p and _self_id_p:
+                            _proactive_role = await GroupRoleResolver.resolve_role(
+                                None, _gid_p, _self_id_p
+                            )
+                    except Exception:
+                        pass
+                    if not _proactive_role:
+                        _proactive_role = "身份解析失败"
+                _proactive_id_block = IdentityPromptBuilder.build(
+                    self_name=_self_name_p,
+                    self_id=_self_id_p,
+                    group_name=_gname_p,
+                    group_id=_gid_p,
+                    include_group_info=_inc_group,
+                    group_role=_proactive_role,  # 🆕
+                    log_prefix="[主动对话-身份提示]",
+                )
+                # 预判断AI是否收到身份提示
+                _prejudge_gets_id = cls._enable_identity_prompt and _id_targets in (
+                    "proactive_judge_only", "decision_and_proactive", "reply_and_proactive", "all_four"
+                )
+                # 生成AI是否收到身份提示
+                _gen_gets_id = cls._enable_identity_prompt and _id_targets in (
+                    "proactive_gen_only", "decision_and_proactive", "reply_and_proactive", "all_four"
+                )
 
             formatted_context = await ContextManager.format_context_for_ai(
                 history_messages,
@@ -4359,7 +3690,6 @@ class ProactiveChatManager:
                 self_id or "",
                 include_timestamp=cls._include_timestamp,
                 include_sender_info=cls._include_sender_info,
-                window_buffered_messages=window_buffered_msgs,
             )
 
             if debug_mode:
@@ -4464,6 +3794,7 @@ class ProactiveChatManager:
                         "4. 当前时间段是否适合主动发言（深夜可能不太合适）\n"
                         "5. 结合你的人格特点，判断你这个角色在当前情境下是否会主动说话\n\n"
                         "历史标记说明：\n"
+                        "- 上下文中的每条消息都用大括号 { } 包裹以明确消息边界。\n"
                         '- 历史中你的回复末尾可能带有"[追加消息上下文]"标记，表示那次回复时你已参考了紧随其后保存的追加消息，\n'
                         "  这些追加消息虽然在历史中排在你的回复之后，但实际上是在你回复之前收到的，不要对此感到困惑\n\n"
                         "【默认输出要求】：\n"
@@ -4536,42 +3867,39 @@ class ProactiveChatManager:
                             "你当前扮演的人格设定如下，请以此人格的视角进行判断：\n\n"
                             + judge_persona_prompt
                         )
+                    if _proactive_id_block and _prejudge_gets_id:
+                        judge_system_prompt += _proactive_id_block
 
-                    # 获取AI提供商（复用读空气AI的配置）
-                    judge_provider = None
-                    if cls._decision_ai_provider_id:
-                        judge_provider = context.get_provider_by_id(
-                            cls._decision_ai_provider_id
-                        )
-                    if not judge_provider:
-                        judge_provider = context.get_using_provider()
-
-                    if not judge_provider:
-                        logger.warning(
-                            "[主动对话-AI预判断] 未找到可用的AI提供商，跳过本次主动对话"
-                        )
-                        logger.info(
-                            "[主动对话-AI预判断] 无可用AI提供商，跳过本次（不影响打分/概率/冷淡期/沉默计时器机制）"
-                        )
-                        return
-
-                    # 调用AI判断（带超时控制）
+                    # 调用AI判断（支持备用提供商：超时/报错/空响应自动换下一个）
                     judge_timeout = cls._proactive_ai_judge_timeout
 
-                    async def _call_judge_ai():
-                        resp = await judge_provider.text_chat(
+                    async def _attempt_judge(provider):
+                        resp = await provider.text_chat(
                             prompt=judge_full_prompt,
                             contexts=[],
                             image_urls=[],
                             func_tool=None,
                             system_prompt=judge_system_prompt,
-                            session_id=f"{platform_id}_{chat_id}",
+                            session_id=unified_msg_origin,
                         )
                         return resp.completion_text
 
-                    judge_response = await asyncio.wait_for(
-                        _call_judge_ai(), timeout=judge_timeout
+                    judge_response, _used_provider, _ai_errored = await call_ai_with_fallback(
+                        context,
+                        cls._decision_ai_provider_id,
+                        cls._decision_ai_fallback_provider_ids,
+                        _attempt_judge,
+                        timeout=judge_timeout,
+                        label="主动对话-AI预判断",
+                        umo=unified_msg_origin,
                     )
+
+                    if not judge_response:
+                        if _ai_errored:
+                            logger.info(
+                                "[主动对话-AI预判断] 超时跳过，不影响打分/概率/冷淡期/沉默计时器机制，快速进入下一次"
+                            )
+                        return
 
                     # 🆕 统一解析协议：支持额外推理块提取
                     from .ai_response_filter import AIResponseFilter
@@ -4633,14 +3961,6 @@ class ProactiveChatManager:
                     # 恢复原始提示词（判断AI的提示词不传递给生成AI）
                     final_message = saved_final_message
 
-                except asyncio.TimeoutError:
-                    logger.warning(
-                        f"[主动对话-AI预判断] 群{chat_key} - AI判断超时（{cls._proactive_ai_judge_timeout}秒），跳过本次主动对话"
-                    )
-                    logger.info(
-                        "[主动对话-AI预判断] 超时跳过，不影响打分/概率/冷淡期/沉默计时器机制，快速进入下一次"
-                    )
-                    return
                 except Exception as e:
                     logger.error(
                         f"[主动对话-AI预判断] 群{chat_key} - {format_ai_error(e, '主动对话预判断')}"
@@ -4681,10 +4001,8 @@ class ProactiveChatManager:
             system_prompt = ""
             begin_dialogs_text = ""
             try:
-                # 直接调用 get_default_persona_v3() 获取最新人格配置
-                # 这样可以确保：1. 每次都获取最新配置 2. 支持不同会话使用不同人格
-                default_persona = await context.persona_manager.get_default_persona_v3(
-                    unified_msg_origin
+                _, default_persona = await session_persona(
+                    context, unified_msg_origin, platform_name
                 )
 
                 system_prompt = default_persona.get("prompt", "")
@@ -4717,16 +4035,9 @@ class ProactiveChatManager:
             except Exception as e:
                 logger.warning(f"[主动对话-人格获取] 获取失败: {e}，使用空人格")
 
-            # 如果有begin_dialogs，将其追加到prompt末尾（不破坏静态前缀缓存）
-            # 🔧 v1.2.2-hotfix.1: 静态指令不再拼接在 final_message 中，改为存储到 extra
-            # （由 on_llm_request 追加到 system_prompt）
+            # 固定示例和人格在同一个前缀中，保持本轮历史在用户内容位置。
             if begin_dialogs_text:
-                final_message += begin_dialogs_text
-            provider = context.get_using_provider()
-            if not provider:
-                logger.error("[主动对话生成] 未找到可用的AI提供商")
-                return
-
+                system_prompt += begin_dialogs_text
             logger.info("✨ [主动对话生成] 正在调用AI生成主动话题...")
 
             # 🆕 v1.2.0: 创建 ProviderRequest 并尝试触发 on_llm_request 钩子
@@ -4735,7 +4046,7 @@ class ProactiveChatManager:
             # 但显式不向模型传递工具集，避免无意义的工具调用与额外 token 开销。
             req = ProviderRequest(
                 prompt="",
-                session_id=f"{platform_id}_{chat_id}",
+                session_id=unified_msg_origin,
                 image_urls=[],
                 func_tool=None,
                 contexts=[],
@@ -4743,90 +4054,88 @@ class ProactiveChatManager:
                 conversation=None,
             )
 
-            # 🆕 v1.2.0: 尝试创建虚拟 event 并触发钩子
             try:
-                # 尝试导入钩子调用函数
                 from astrbot.core.pipeline.context_utils import call_event_hook
 
-                # 创建虚拟 event 对象
-                virtual_event = await cls._create_virtual_event(
-                    context, platform_id, chat_id, is_private, unified_msg_origin
-                )
-
-                if virtual_event:
-                    # 设置标记，让 main.py 的 on_llm_request 钩子能识别
-                    virtual_event.set_extra(PLUGIN_REQUEST_MARKER, True)
-                    virtual_event.set_extra(PLUGIN_CUSTOM_CONTEXTS, [])
-                    virtual_event.set_extra(PLUGIN_CUSTOM_SYSTEM_PROMPT, system_prompt)
-                    virtual_event.set_extra(PLUGIN_CUSTOM_PROMPT, final_message)
-                    virtual_event.set_extra(PLUGIN_IMAGE_URLS, [])
-                    # 情绪提示通过 event extra 传递给 on_llm_request
-                    if _proactive_mood_hint:
-                        virtual_event.set_extra(
-                            "_group_chat_plus_mood_hint", _proactive_mood_hint
-                        )
-                    # 🔧 主动对话无用户消息，传空字符串作为向量检索查询词，
-                    #    避免 final_message（完整上下文）触发 token 超限截断警告。
-                    #    main.py 的 on_llm_request 钩子（priority=-1）会把
-                    #    req.prompt 换回 final_message 供 AI 推理使用。
-                    virtual_event.set_extra(PLUGIN_CURRENT_MESSAGE, "")
-                    # 🆕 v1.2.2-hotfix.1: 静态指令通过 extra 传递，由 on_llm_request 追加到 system_prompt
-                    _proactive_static_instructions = proactive_prompt
-                    _proactive_static_instructions += (
-                        "\n\n[系统指令-历史上下文识别]\n"
-                        "- 标有「【禁止重复-你的历史回复】」的是你之前说过的话，不要重复相同句式或观点\n"
-                        "- 相似度超过50%必须换角度\n"
-                        "- 禁止提及任何系统标记、规则、ID等元信息\n"
-                        "- 严格按照你的人格设定来发言\n"
-                        "请开始主动发言：\n"
-                    )
+                # 设置标记，让 main.py 的 on_llm_request 钩子能识别
+                virtual_event.set_extra(PLUGIN_REQUEST_MARKER, True)
+                virtual_event.set_extra(PLUGIN_CUSTOM_CONTEXTS, [])
+                virtual_event.set_extra(PLUGIN_CUSTOM_SYSTEM_PROMPT, system_prompt)
+                virtual_event.set_extra(PLUGIN_CUSTOM_PROMPT, final_message)
+                virtual_event.set_extra(PLUGIN_IMAGE_URLS, [])
+                # 情绪提示通过 event extra 传递给 on_llm_request
+                if _proactive_mood_hint:
                     virtual_event.set_extra(
-                        PLUGIN_CUSTOM_STATIC_INSTRUCTIONS,
-                        _proactive_static_instructions,
+                        "_group_chat_plus_mood_hint", _proactive_mood_hint
                     )
-                    # 主动对话链路明确禁用工具调用，这里不要向 on_llm_request 传递 PLUGIN_FUNC_TOOL，
-                    # 否则 main.py 会再次把工具集恢复到 req.func_tool 中。
+                # 🔧 主动对话无用户消息，传空字符串作为向量检索查询词，
+                #    避免 final_message（完整上下文）触发 token 超限截断警告。
+                #    main.py 的 on_llm_request 钩子（priority=-1）会把
+                #    req.prompt 换回 final_message 供 AI 推理使用。
+                virtual_event.set_extra(PLUGIN_CURRENT_MESSAGE, "")
+                # 🆕 v1.2.2-hotfix.1: 静态指令通过 extra 传递，由 on_llm_request 追加到 system_prompt
+                _proactive_static_instructions = proactive_prompt
+                if _proactive_id_block and _gen_gets_id:
+                    _proactive_static_instructions += _proactive_id_block
+                _proactive_static_instructions += (
+                    "\n\n[系统指令-历史上下文识别]\n"
+                    "- 标有「【禁止重复-你的历史回复】」的是你之前说过的话，不要重复相同句式或观点\n"
+                    "- 相似度超过50%必须换角度\n"
+                    "- 禁止提及任何系统标记、规则、ID等元信息\n"
+                    "- 严格按照你的人格设定来发言\n"
+                    "请开始主动发言：\n"
+                )
+                virtual_event.set_extra(
+                    PLUGIN_CUSTOM_STATIC_INSTRUCTIONS,
+                    _proactive_static_instructions,
+                )
+                stopped = await call_event_hook(
+                    virtual_event, EventType.OnLLMRequestEvent, req
+                )
+                if stopped or virtual_event.is_stopped():
+                    return
+                if not req.prompt or not req.prompt.strip():
+                    logger.warning("[主动对话] 钩子未提供有效上下文，跳过本次生成")
+                    return
+            except Exception as exc:
+                logger.warning(f"[主动对话] 准备模型请求失败，跳过本次生成（{type(exc).__name__}）")
+                return
 
-                    # 触发 on_llm_request 钩子
-                    await call_event_hook(
-                        virtual_event, EventType.OnLLMRequestEvent, req
-                    )
-
-                    if debug_mode:
-                        logger.info(
-                            "✅ [主动对话] 已触发 on_llm_request 钩子，其他插件可注入提示词"
-                        )
-                        logger.info(
-                            f"  - system_prompt 长度变化: {len(system_prompt)} -> {len(req.system_prompt)}"
-                        )
-                else:
-                    logger.warning("[主动对话] 无法创建虚拟 event，跳过钩子触发")
-            except ImportError as e:
-                logger.warning(f"[主动对话] 无法导入钩子模块: {e}，跳过钩子触发")
-            except Exception as e:
-                logger.warning(f"[主动对话] 触发钩子失败: {e}，继续使用原始请求")
-
-            # 调用AI生成
+            # 调用AI生成（支持备用提供商：超时/报错/空响应自动换下一个）
+            # 主动对话生成的超时由平台管理，插件侧不设置 timeout（call_ai_with_fallback 中 timeout=None）
             try:
                 _generation_start = time.time()
-                completion_result = await provider.text_chat(
-                    prompt=req.prompt,
-                    session_id=req.session_id,
-                    contexts=req.contexts,
-                    system_prompt=req.system_prompt,
-                    image_urls=req.image_urls,
-                    func_tool_manager=None,
+
+                async def _attempt_gen(provider):
+                    resp = await provider.text_chat(
+                        prompt=req.prompt,
+                        session_id=req.session_id,
+                        contexts=req.contexts,
+                        system_prompt=req.system_prompt,
+                        image_urls=req.image_urls,
+                        func_tool=None,
+                    )
+                    return resp.completion_text if (resp and hasattr(resp, "completion_text")) else None
+
+                gen_text, _used_provider, _gen_errored = await call_ai_with_fallback(
+                    context,
+                    "",  # 主提供商 = 平台当前默认回复AI
+                    cls._proactive_gen_fallback_provider_ids,
+                    _attempt_gen,
+                    timeout=None,  # 超时由平台自身管理
+                    label="主动对话生成",
+                    umo=unified_msg_origin,
                 )
                 _generation_elapsed = time.time() - _generation_start
 
-                if not completion_result or not hasattr(
-                    completion_result, "completion_text"
-                ):
+                if not gen_text:
                     logger.warning("[主动对话生成] AI未生成有效内容")
                     return
 
-                generated_content = completion_result.completion_text.strip()
-                original_generated_content = generated_content
+                source_content = clean_text(gen_text).strip()
+                if not source_content:
+                    logger.info("[主动对话生成] 响应不含可发送正文，跳过本次发送")
+                    return
 
                 timeout_warning = cls._proactive_generation_timeout_warning
                 if _generation_elapsed > timeout_warning:
@@ -4839,7 +4148,7 @@ class ProactiveChatManager:
                     )
 
                 logger.info(
-                    f"✅ [主动对话生成] AI成功生成内容，长度: {len(generated_content)} 字符"
+                    f"✅ [主动对话生成] AI成功生成内容，长度: {len(source_content)} 字符"
                 )
             except Exception as e:
                 logger.error(f"{format_ai_error(e, '主动对话生成')}")
@@ -4850,12 +4159,10 @@ class ProactiveChatManager:
 
             # ========== 🆕 v1.2.0: 应用输出内容过滤（独立于保存过滤，与普通回复流程一致）==========
             # 输出过滤：控制发送给用户的内容
-            filtered_generated_content = generated_content
+            output_content = source_content
             try:
                 if cls._content_filter:
-                    filtered_generated_content = cls._content_filter.process_for_output(
-                        generated_content
-                    )
+                    output_content = cls._content_filter.process_for_output(source_content)
                 elif (
                     cls._enable_output_content_filter
                     and cls._output_content_filter_rules
@@ -4863,42 +4170,42 @@ class ProactiveChatManager:
                     # 冗余设计：如果没有共享过滤器实例，使用静态方法直接过滤
                     from .content_filter import ContentFilter
 
-                    filtered_generated_content = ContentFilter.filter_for_output(
-                        generated_content,
+                    output_content = ContentFilter.filter_for_output(
+                        source_content,
                         cls._enable_output_content_filter,
                         cls._output_content_filter_rules,
                     )
             except Exception as e:
                 logger.error(
-                    f"[主动对话-输出过滤] 过滤时发生异常，将使用原始内容: {e}",
-                    exc_info=True,
+                    f"[主动对话-输出过滤] 过滤异常，跳过本次发送（{type(e).__name__}）"
                 )
-                filtered_generated_content = generated_content
+                return
 
-            if filtered_generated_content != generated_content:
+            if output_content != source_content:
                 logger.info(
-                    f"[主动对话-输出过滤] 已过滤AI回复，原长度: {len(generated_content)}, 过滤后: {len(filtered_generated_content)}"
+                    f"[主动对话-输出过滤] 已过滤AI回复，原长度: {len(source_content)}, 过滤后: {len(output_content)}"
                 )
-                generated_content = filtered_generated_content
 
-            # 检查过滤后是否为空
-            if not generated_content.strip():
+            if not output_content.strip():
                 logger.info("[主动对话-输出过滤] 过滤后内容为空，跳过发送")
                 return
 
-            # 🔧 保存原始内容（未添加错字），用于重复检测和缓存
-            original_generated_content = generated_content
+            # 去重使用输出过滤后的正文，错字和 @ 转换只改变实际发送的消息。
+            send_content = output_content
 
             # ========== 步骤5.6: 🔄 重复消息检测（必须在错字模拟之前）==========
             # 检查生成的内容是否与最近发送的消息重复
-            # 🔧 重要：重复检测只拦截发送，不影响后续流程（临时概率提升等）
-            # 🔧 重要：必须基于原始内容检测，不受错字影响
+            # 重复拦截意味着本次没有真实发言：不能保存主动提示/AI回复、
+            # 不能把缓存转正，也不能记录主动成功或临时概率提升。
+            # finally 仍会释放主动流程锁，让后续普通回复/冷群转正继续运行。
             is_duplicate_blocked = False
-            if cls.check_duplicate_message(chat_key, original_generated_content):
+            if cls.check_duplicate_message(chat_key, output_content):
                 logger.warning(
-                    f"🚫 [主动对话] 群{chat_key} - 检测到重复消息，已拦截发送（但后续流程继续执行）"
+                    f"🚫 [主动对话] 群{chat_key} - 检测到重复消息，已跳过本次主动对话"
+                    "（不发送、不保存、不转正缓存、不记录主动成功）"
                 )
                 is_duplicate_blocked = True
+                return
 
             # ========== 步骤5.7: 🆕 应用错字模拟（在重复检测之后，装饰性修改）==========
             try:
@@ -4912,21 +4219,20 @@ class ProactiveChatManager:
                     ):
                         processed_content = (
                             plugin_instance.typo_generator.process_reply(
-                                generated_content
+                                send_content
                             )
                         )
-                        if processed_content != generated_content:
+                        if processed_content != send_content:
                             if debug_mode:
                                 logger.info(
-                                    f"[主动对话-错字模拟] 已添加错字，原长度: {len(generated_content)}, "
+                                    f"[主动对话-错字模拟] 已添加错字，原长度: {len(send_content)}, "
                                     f"处理后: {len(processed_content)}"
                                 )
-                            generated_content = processed_content  # 更新发送的内容
-                            # 注意：original_generated_content保持不变，用于缓存
+                            send_content = processed_content  # 更新发送的内容
             except Exception as e:
                 logger.error(f"[主动对话-错字模拟] 处理时发生异常: {e}", exc_info=True)
 
-            # ========== 步骤5.8: 🆕 应用延迟模拟（基于原始内容长度）==========
+            # ========== 步骤5.8: 🆕 应用延迟模拟（基于实际输出正文）==========
             try:
                 if (
                     hasattr(plugin_instance, "typing_simulator_enabled")
@@ -4942,7 +4248,7 @@ class ProactiveChatManager:
                         _typing_start = time.time()
                         # 延迟基于原始内容长度计算
                         await plugin_instance.typing_simulator.simulate_if_needed(
-                            original_generated_content
+                            output_content
                         )
                         _typing_elapsed = time.time() - _typing_start
 
@@ -4987,7 +4293,7 @@ class ProactiveChatManager:
                             pass
                         # 尝试将 [at:QQ号] 标签转换为真实的 At 组件
                         at_converted, message_chain = cls.convert_at_tags_to_components(
-                            generated_content,
+                            send_content,
                             platform_id,
                             debug_mode,
                             platform_name_for_at,
@@ -4998,7 +4304,7 @@ class ProactiveChatManager:
                             )
                     else:
                         # 未启用 @ 转换，直接使用纯文本消息链
-                        message_chain = MessageChain().message(generated_content)
+                        message_chain = MessageChain().message(send_content)
                 except Exception as e:
                     logger.error(
                         f"[主动对话发送] 群{chat_key} - 构造消息链失败: {e}",
@@ -5006,7 +4312,7 @@ class ProactiveChatManager:
                     )
                     # 🆕 v1.2.0: 如果转换失败，尝试使用原始文本消息链
                     try:
-                        message_chain = MessageChain().message(generated_content)
+                        message_chain = MessageChain().message(send_content)
                         logger.info("[主动对话发送] 已回退到纯文本消息链")
                     except Exception as fallback_e:
                         logger.error(
@@ -5015,117 +4321,28 @@ class ProactiveChatManager:
                         )
                         return
 
-                # 🔧 修复：直接使用platform_id，不需要从历史消息中获取
-                # platform_id已经在上面通过platform_manager或历史消息获取到了
-                actual_platform_id = platform_id
-
-                # 获取所有可用平台
-                available_platforms = []
-                try:
-                    if hasattr(context, "platform_manager") and hasattr(
-                        context.platform_manager, "platform_insts"
-                    ):
-                        for platform in context.platform_manager.platform_insts:
-                            platform_inst_id = (  # 🔧 修复：使用不同的变量名避免覆盖函数参数
-                                platform.meta().id
-                                if hasattr(platform, "meta")
-                                else "unknown"
-                            )
-                            available_platforms.append(platform_inst_id)
-                except Exception as e:
-                    logger.warning(f"[主动对话发送] 获取可用平台列表失败: {e}")
-
-                # 构造session字符串（使用platform_id）
-                message_type = "FriendMessage" if is_private else "GroupMessage"
-                session_str = f"{actual_platform_id}:{message_type}:{chat_id}"
-
-                if debug_mode:
-                    logger.info(
-                        f"[主动对话发送] 准备发送消息，session={session_str}, 可用平台={available_platforms}"
-                    )
-
-                # 尝试发送消息
-                success = False
-                used_platform = actual_platform_id  # 🔧 修复：使用platform_id
-
-                try:
-                    success = await context.send_message(session_str, message_chain)
-                except ValueError as ve:
-                    logger.error(
-                        f"[主动对话发送] 群{chat_key} - Session格式错误: {ve}, session_str={session_str}",
-                        exc_info=True,
-                    )
-                    # Session格式错误，尝试其他平台
-                    success = False
-                except Exception as send_error:
-                    logger.warning(
-                        f"[主动对话发送] 使用平台 {actual_platform_id} 发送失败: {send_error}，将尝试其他平台"
-                    )
-                    success = False
-
-                # 如果发送失败，尝试所有可用平台
-                if not success and available_platforms:
-                    logger.info(
-                        f"[主动对话发送] 使用平台 {actual_platform_id} 发送失败，尝试其他可用平台: {available_platforms}"
-                    )
-                    for test_platform in available_platforms:
-                        if test_platform == actual_platform_id:
-                            continue  # 已经试过了
-
-                        test_session_str = f"{test_platform}:{message_type}:{chat_id}"
-                        try:
-                            if debug_mode:
-                                logger.info(
-                                    f"[主动对话发送] 尝试使用平台 {test_platform}, session={test_session_str}"
-                                )
-                            test_success = await context.send_message(
-                                test_session_str, message_chain
-                            )
-                            if test_success:
-                                success = True
-                                used_platform = test_platform
-                                logger.info(
-                                    f"[主动对话发送] ✅ 使用平台 {test_platform} 发送成功"
-                                )
-                                break
-                        except Exception as e:
-                            if debug_mode:
-                                logger.info(
-                                    f"[主动对话发送] 尝试平台 {test_platform} 失败: {e}"
-                                )
-                            continue
-
-                if not success:
-                    logger.error(
-                        f"[主动对话发送] 群{chat_key} - 消息发送失败（所有平台都尝试失败）: "
-                        f"尝试的session={session_str}, 初始platform_id={actual_platform_id}, "
-                        f"is_private={is_private}, chat_id={chat_id}, "
-                        f"可用平台={available_platforms if available_platforms else '无法获取'}"
-                    )
+                # 同群的另一个实例不一定拥有发送权限。投递失败时不得跨号重发。
+                if not cls.is_group_enabled(chat_key):
                     return
-                logger.info(
-                    f"✅ [主动对话发送] 群{chat_key} - 消息已发送 (platform_id={used_platform})"
-                )
+                current = cls._platform_meta[chat_key]
+                if current["origin"] != unified_msg_origin or current["self_id"] != self_id:
+                    return
+                try:
+                    success = await target.send(context, message_chain)
+                except Exception as send_error:
+                    logger.warning(f"[主动对话] 原实例投递失败，保留缓存 ({type(send_error).__name__})")
+                    return
+                if not success:
+                    logger.warning("[主动对话] 原实例未确认发送，跳过保存")
+                    return
 
-                # 🔄 记录已发送的回复（用于后续重复检测）
-                # 🔧 重要：记录原始内容（未添加错字），确保重复检测有效
-                cls.record_proactive_reply(chat_key, original_generated_content)
+                cls.record_proactive_reply(chat_key, output_content)
             else:
                 # 重复消息被拦截，跳过发送但记录日志
                 if debug_mode:
                     logger.info(
                         "[主动对话-步骤6] 跳过发送（重复消息已拦截），继续后续流程"
                     )
-
-            # 🆕 保存本次主动对话内容，用于下次重试时提醒AI
-            # 🔧 即使是重复消息被拦截，也保存内容用于重试场景
-            # 🔧 重要：保存原始内容（未添加错字），用于重试时的上下文
-            state["last_proactive_content"] = original_generated_content
-            if debug_mode:
-                logger.info(
-                    f"💾 [主动对话-保存内容] 群{chat_key} - "
-                    f"已保存本次主动对话内容（{len(original_generated_content)}字符），用于重试场景"
-                )
 
             # ========== 步骤7: 保存历史（使用官方对话系统，与主动回复逻辑一致）==========
             # 🔧 如果是重复消息被拦截，跳过保存AI消息，但用户消息/提示词仍然保存
@@ -5141,9 +4358,8 @@ class ProactiveChatManager:
             from .message_cleaner import MessageCleaner
 
             # 构造unified_msg_origin（与主动回复逻辑一致）
-            message_type_str = "FriendMessage" if is_private else "GroupMessage"
-            unified_msg_origin = f"{used_platform}:{message_type_str}:{chat_id}"
-
+            # 继续沿用收件时的会话和实例，不能根据群号重建路由。
+            used_storage_platform_name = storage_platform_name
             if debug_mode:
                 logger.info(f"[主动对话保存] unified_msg_origin: {unified_msg_origin}")
 
@@ -5173,52 +4389,42 @@ class ProactiveChatManager:
                 # 移除记忆部分
                 user_message = user_message.split("=== 背景信息 ===")[0].strip()
 
-            # 清理AI回复（确保不包含系统提示词）
-            bot_message = (
-                MessageCleaner.clean_message(generated_content) or generated_content
-            )
-
-            # 🆕 v1.2.0: 应用保存内容过滤（独立于输出过滤，与普通回复流程一致）
-            # ⚠️ 注意：保存时不包含错字，保持原始内容
-            # 这样确保：
-            # 1. 错字和延迟仅影响显示效果，不改变AI的上下文认知
-            # 2. 重复检测基于原始内容（不含错字和过滤）
-            # 保存过滤：控制保存到历史记录的内容
-            bot_message_to_save = bot_message
+            # 输出和保存各自从模型正文开始，保存规则不能依赖展示结果。
+            filtered_history = source_content
             try:
                 if cls._content_filter:
-                    bot_message_to_save = cls._content_filter.process_for_save(
-                        bot_message
-                    )
+                    filtered_history = cls._content_filter.process_for_save(source_content)
                 elif cls._enable_save_content_filter and cls._save_content_filter_rules:
                     # 冗余设计：如果没有共享过滤器实例，使用静态方法直接过滤
                     from .content_filter import ContentFilter
 
-                    bot_message_to_save = ContentFilter.filter_for_save(
-                        bot_message,
+                    filtered_history = ContentFilter.filter_for_save(
+                        source_content,
                         cls._enable_save_content_filter,
                         cls._save_content_filter_rules,
                     )
             except Exception as e:
                 logger.error(
-                    f"[主动对话-保存过滤] 过滤时发生异常，将使用原始内容: {e}",
-                    exc_info=True,
+                    f"[主动对话-保存过滤] 过滤异常，跳过本条 AI 历史（{type(e).__name__}）"
                 )
-                bot_message_to_save = bot_message
+                filtered_history = ""
 
-            if bot_message_to_save != bot_message:
+            if filtered_history != source_content:
                 logger.info(
-                    f"[主动对话-保存过滤] 已过滤AI回复，原长度: {len(bot_message)}, 过滤后: {len(bot_message_to_save)}"
+                    f"[主动对话-保存过滤] 已过滤AI回复，原长度: {len(source_content)}, 过滤后: {len(filtered_history)}"
                 )
-                bot_message = bot_message_to_save
-            else:
-                bot_message = bot_message_to_save
+            # 清理系统提示时只允许回退到过滤后的文本，不能恢复已删除的内容。
+            bot_message = (
+                MessageCleaner.clean_message(filtered_history) or filtered_history.strip()
+            )
+
+            # 重试内容会进入下次提示并落盘，复用无身份前缀的保存结果。
+            state["last_proactive_content"] = bot_message or None
 
             if debug_mode:
                 logger.info(
-                    f"[主动对话保存] 用户消息（清理后）: {user_message[:100]}..."
+                    f"[主动对话保存] 提示词长度: {len(user_message)}，AI 回复长度: {len(bot_message)}"
                 )
-                logger.info(f"[主动对话保存] AI回复（清理后）: {bot_message[:100]}...")
 
             # 获取conversation_manager
             cm = context.conversation_manager
@@ -5226,14 +4432,8 @@ class ProactiveChatManager:
                 logger.error("[主动对话保存] 无法获取conversation_manager")
                 return
 
-            # 获取platform_id
-            platform_id = used_platform  # 使用实际发送成功的平台ID
-            try:
-                # 尝试从context获取platform_id
-                if hasattr(context, "get_platform_id"):
-                    platform_id = context.get_platform_id()
-            except Exception:
-                pass
+            # 使用实际发送成功的平台实例ID保存官方会话，避免无 event 场景误取其他实例。
+            platform_id = used_platform
 
             # 获取当前对话ID，如果没有则创建
             curr_cid = await cm.get_curr_conversation_id(unified_msg_origin)
@@ -5245,7 +4445,7 @@ class ProactiveChatManager:
                     )
 
                 # 创建对话标题
-                title = f"群聊 {chat_id}" if not is_private else f"私聊 {chat_id}"
+                title = f"群聊 {raw_id(chat_id)}" if not is_private else f"私聊 {chat_id}"
 
                 try:
                     curr_cid = await cm.new_conversation(
@@ -5278,28 +4478,16 @@ class ProactiveChatManager:
                 conversation = await cm.get_conversation(
                     unified_msg_origin=unified_msg_origin, conversation_id=curr_cid
                 )
-                if conversation and conversation.history:
-                    # 解析现有的历史记录（完整历史，不受上下文限制）
-                    try:
-                        history_list = json.loads(conversation.history)
-                        if not isinstance(history_list, list):
-                            history_list = []
-                        if debug_mode:
-                            logger.info(
-                                f"[主动对话保存] 从对话中获取到 {len(history_list)} 条现有历史记录（完整历史，不受上下文限制）"
-                            )
-                    except (json.JSONDecodeError, TypeError) as parse_err:
-                        logger.warning(
-                            f"[主动对话保存] 解析现有历史记录失败: {parse_err}，将使用空列表"
-                        )
-                        history_list = []
+                history_list = history_record.read_history(conversation, unified_msg_origin)
             except Exception as get_err:
-                logger.error(f"[主动对话保存] 获取对话失败: {get_err}", exc_info=True)
-                conversation = None
+                logger.error(f"[主动对话保存] 获取对话失败，保留原历史: {get_err}")
+                return
 
             # ========== 🔧 修复：缓存消息转正保存（与普通流程一致）==========
             # 获取待转正的缓存消息
             cached_messages_to_convert = []
+            cached_messages_raw = []
+            for_save = []
             cached_count_before_clear = 0
             if (
                 hasattr(plugin_instance, "pending_messages_cache")
@@ -5307,9 +4495,11 @@ class ProactiveChatManager:
                 and len(plugin_instance.pending_messages_cache[chat_id]) > 0
             ):
                 # 🔧 修复：过滤过期的缓存消息，避免转正已过期的消息
-                cached_messages_raw = cls.filter_expired_cached_messages(
-                    plugin_instance.pending_messages_cache[chat_id]
-                )
+                # 只转正生成前读取的记录，保留生成过程中到达的普通消息。
+                active_objects = {id(msg) for msg in plugin_instance.pending_messages_cache[chat_id]}
+                cached_messages_raw = [
+                    item for item in pending_snapshot if id(item) in active_objects
+                ]
                 # 过滤掉窗口缓冲消息（主动对话保存只处理普通缓存）
                 cached_messages_raw = [
                     msg
@@ -5323,33 +4513,16 @@ class ProactiveChatManager:
                         f"[主动对话保存] 发现 {cached_count_before_clear} 条待转正的缓存消息"
                     )
 
-                # 提取现有历史中的消息内容（用于去重）
-                existing_contents = set()
-                for msg in history_list:
-                    if isinstance(msg, dict) and "content" in msg:
-                        content = ContextManager._make_content_hashable(msg["content"])
-                        if content is not None:
-                            existing_contents.add(content)
-
-                # 处理每条缓存消息，转换为官方格式并去重
-                for cached_msg in cached_messages_raw:
+                # 只根据来源 ID 跳过已持久化的记录。
+                for_save = history_record.unseen_cache(
+                    history_record.own_records(history_list, unified_msg_origin, self_id),
+                    cached_messages_raw,
+                )
+                for cached_msg in for_save:
                     if isinstance(cached_msg, dict) and "content" in cached_msg:
                         raw_content = ContextManager._content_to_safe_text(
                             cached_msg.get("content", "")
                         )
-
-                        # 去重检查
-                        if (
-                            ContextManager._make_content_hashable(
-                                cached_msg.get("content", "")
-                            )
-                            in existing_contents
-                        ):
-                            if debug_mode:
-                                logger.info(
-                                    f"[主动对话保存] 跳过重复的缓存消息: {raw_content[:50]}..."
-                                )
-                            continue
 
                         # 添加元数据（发送者信息、时间戳等）
                         sender_id = cached_msg.get("sender_id", "unknown")
@@ -5399,27 +4572,14 @@ class ProactiveChatManager:
                         cached_image_urls = cached_msg.get("image_urls", [])
 
                         if cached_image_urls:
-                            # 有图片URL，构建多模态消息格式
-                            multimodal_content = []
-
-                            # 添加文本部分
-                            if formatted_content:
-                                multimodal_content.append(
-                                    {"type": "text", "text": formatted_content}
+                            # 有图片URL，构建多模态消息格式，并按 [图片]/[Image] 占位原位插入。
+                            multimodal_content = (
+                                ContextManager._build_multimodal_conversation_content(
+                                    formatted_content, cached_image_urls
                                 )
-
-                            # 添加图片URL部分
-                            for img_url in cached_image_urls:
-                                if img_url:
-                                    multimodal_content.append(
-                                        {
-                                            "type": "image_url",
-                                            "image_url": {"url": img_url},
-                                        }
-                                    )
-
+                            )
                             cached_messages_to_convert.append(
-                                {"role": "user", "content": multimodal_content}
+                                history_record.cache_entry(cached_msg, multimodal_content, self_id=self_id)
                             )
 
                             if debug_mode:
@@ -5429,14 +4589,8 @@ class ProactiveChatManager:
                         else:
                             # 无图片URL，使用普通文本格式
                             cached_messages_to_convert.append(
-                                {"role": "user", "content": formatted_content}
+                                history_record.cache_entry(cached_msg, formatted_content, self_id=self_id)
                             )
-
-                        existing_contents.add(
-                            ContextManager._make_content_hashable(
-                                cached_msg.get("content", "")
-                            )
-                        )
 
                 if debug_mode:
                     logger.info(
@@ -5451,19 +4605,47 @@ class ProactiveChatManager:
                 )
 
             # 再添加主动对话的系统提示词和AI回复
-            # 🔧 系统提示词始终保存，AI回复只在非重复时保存
-            history_list.append({"role": "user", "content": user_message})
-            if not is_duplicate_blocked:
-                history_list.append({"role": "assistant", "content": bot_message})
+            # 保存过滤清空 AI 正文时，仍按原有流程转正缓存并保留主动提示。
+            history_list.append(history_record.entry("user", user_message, time.time(), self_id=self_id))
+            if not is_duplicate_blocked and bot_message:
+                # 身份提示：附加保存前缀
+                _proactive_save_prefix = ""
+                if cls._enable_identity_prompt and cls._identity_prompt_save_to_history:
+                    _save_mode_p = cls._identity_prompt_save_group_mode
+                    # 🆕 解析 bot 自身的群角色（主动对话保存前缀）
+                    _proactive_save_role = ""
+                    if cls._enable_group_role_display:
+                        try:
+                            _gid_sp = raw_id(chat_id)
+                            _self_sp = str(self_id or "")
+                            if _gid_sp and _self_sp:
+                                _proactive_save_role = await GroupRoleResolver.resolve_role(
+                                    None, _gid_sp, _self_sp
+                                )
+                        except Exception:
+                            pass
+                    _proactive_save_prefix = IdentityPromptBuilder.build_save_prefix(
+                        self_name=_resolved_self_name,
+                        self_id=str(self_id or ""),
+                        group_name=None,
+                        group_id=raw_id(chat_id),
+                        save_group_mode=_save_mode_p,
+                        group_role=_proactive_save_role,  # 🆕
+                        log_prefix="[主动对话-保存前缀]",
+                    )
+                if _proactive_save_prefix:
+                    bot_message = _proactive_save_prefix + bot_message
+                history_list.append(history_record.entry("assistant", bot_message, time.time(), self_id=self_id))
 
             if debug_mode:
                 logger.info(
-                    f"[主动对话保存] 准备保存，缓存转正{len(cached_messages_to_convert)}条 + 主动对话2条，总计 {len(history_list)} 条"
+                    f"[主动对话保存] 准备保存，缓存转正{len(cached_messages_to_convert)}条，总计 {len(history_list)} 条"
                 )
 
             # 使用官方API保存（与主动回复逻辑一致）
             success = await ContextManager._try_official_save(
-                cm, unified_msg_origin, curr_cid, history_list
+                cm, unified_msg_origin, curr_cid, history_list,
+                expected_revision=getattr(conversation, "revision", None),
             )
 
             if success:
@@ -5475,12 +4657,60 @@ class ProactiveChatManager:
                 if debug_mode:
                     logger.info("[主动对话保存] 保存失败，缓存保留（待下次使用或清理）")
 
+            # 主动对话成功转正的普通缓存也补写入 platform_message_history。
+            # 仅兼容旧版；新平台自行控制群消息记录。
+            if (
+                success
+                and cached_count_before_clear > 0
+                and context
+                and hasattr(context, "message_history_manager")
+                and not ContextManager.uses_native_group_history(context, is_private)
+            ):
+                for cached_msg in for_save:
+                    try:
+                        if (
+                            not isinstance(cached_msg, dict)
+                            or "content" not in cached_msg
+                        ):
+                            continue
+                        msg_content = cached_msg.get("content", "")
+                        if msg_content == "":
+                            continue
+                        message_chain_dict = (
+                            ContextManager._build_platform_history_content(
+                                msg_content, cached_msg.get("image_urls", [])
+                            )
+                        )
+                        await ContextManager.insert_platform_history_for_cache_message(
+                            context=context,
+                            platform_id=used_platform,
+                            user_id=raw_id(chat_id),
+                            content=message_chain_dict,
+                            sender_id=cached_msg.get("sender_id", "unknown"),
+                            sender_name=cached_msg.get("sender_name", "未知用户"),
+                            message_id=history_record.record_id(cached_msg),
+                            log_prefix="主动对话保存",
+                        )
+                        if debug_mode:
+                            logger.info(
+                                f"[主动对话保存] platform_message_history 写入缓存转正消息成功: "
+                                f"sender={cached_msg.get('sender_name', '未知')}, "
+                                f"content_preview={msg_content[:80]}..."
+                            )
+                    except Exception as e:
+                        logger.warning(
+                            f"[主动对话保存] platform_message_history 写入缓存转正消息失败 "
+                            f"(sender={cached_msg.get('sender_name', '未知')}): {e}"
+                        )
+
             # 同时保存到自定义历史（用于兼容）
             # 注意：需要在清空缓存之前保存，所以使用之前获取的 cached_messages_raw
             try:
-                file_path = ContextManager._get_storage_path(
-                    used_platform, is_private, chat_id
-                )
+                file_path = None
+                if success and ContextManager._is_custom_storage_enabled():
+                    file_path = ContextManager._get_storage_path(
+                        used_storage_platform_name, is_private, chat_id
+                    )
                 # 🔧 修复：检查 file_path 是否为 None
                 if file_path is None:
                     if debug_mode:
@@ -5488,38 +4718,24 @@ class ProactiveChatManager:
                             "[主动对话保存] 无法获取存储路径，跳过保存到自定义历史"
                         )
                 else:
-                    history = ContextManager.get_history_messages_by_params(
-                        used_platform, is_private, chat_id, -1
-                    )
-                    if history is None:
-                        history = []
+                    history = []
 
                     # 🔧 修复：先保存缓存转正的消息到自定义历史
                     # 使用之前获取的 cached_messages_raw（在清空缓存之前获取的
                     if cached_count_before_clear > 0:
-                        # 重新获取缓存消息（此时还未清空）
-                        # 🔧 修复：过滤过期的缓存消息
-                        cached_for_custom = []
-                        if (
-                            hasattr(plugin_instance, "pending_messages_cache")
-                            and chat_id in plugin_instance.pending_messages_cache
-                        ):
-                            cached_for_custom = cls.filter_expired_cached_messages(
-                                plugin_instance.pending_messages_cache.get(chat_id, [])
-                            )
-
-                        for cached_msg in cached_for_custom:
+                        # 与官方会话使用完全相同的来源快照。
+                        for cached_msg in for_save:
                             if isinstance(cached_msg, dict) and "content" in cached_msg:
                                 try:
                                     cached_astrbot_msg = AstrBotMessage()
                                     cached_astrbot_msg.message_str = cached_msg.get(
                                         "content", ""
                                     )
-                                    cached_astrbot_msg.platform_name = used_platform
-                                    cached_astrbot_msg.timestamp = int(
-                                        cached_msg.get("message_timestamp")
-                                        or cached_msg.get("timestamp")
-                                        or time.time()
+                                    cached_astrbot_msg.platform_name = (
+                                        used_storage_platform_name
+                                    )
+                                    cached_astrbot_msg.timestamp = history_record.epoch(
+                                        cached_msg.get("message_timestamp") or cached_msg.get("timestamp")
                                     )
                                     cached_astrbot_msg.type = (
                                         MessageType.GROUP_MESSAGE
@@ -5527,7 +4743,7 @@ class ProactiveChatManager:
                                         else MessageType.FRIEND_MESSAGE
                                     )
                                     if not is_private:
-                                        cached_astrbot_msg.group_id = chat_id
+                                        cached_astrbot_msg.group_id = raw_id(chat_id)
                                     cached_astrbot_msg.sender = MessageMember(
                                         user_id=cached_msg.get("sender_id", "unknown"),
                                         nickname=cached_msg.get(
@@ -5535,10 +4751,8 @@ class ProactiveChatManager:
                                         ),
                                     )
                                     cached_astrbot_msg.self_id = self_id or ""
-                                    cached_astrbot_msg.session_id = chat_id
-                                    cached_astrbot_msg.message_id = (
-                                        f"cached_{cached_astrbot_msg.timestamp}"
-                                    )
+                                    cached_astrbot_msg.session_id = raw_id(chat_id)
+                                    cached_astrbot_msg.message_id = history_record.record_id(cached_msg)
                                     history.append(cached_astrbot_msg)
                                 except Exception as e:
                                     logger.warning(
@@ -5547,8 +4761,8 @@ class ProactiveChatManager:
 
                     # 保存主动对话系统提示
                     system_msg = AstrBotMessage()
-                    system_msg.message_str = combined_prompt
-                    system_msg.platform_name = used_platform
+                    system_msg.message_str = user_message
+                    system_msg.platform_name = used_storage_platform_name
                     system_msg.timestamp = int(time.time())
                     system_msg.type = (
                         MessageType.GROUP_MESSAGE
@@ -5556,72 +4770,63 @@ class ProactiveChatManager:
                         else MessageType.FRIEND_MESSAGE
                     )
                     if not is_private:
-                        system_msg.group_id = chat_id
+                        system_msg.group_id = raw_id(chat_id)
                     system_msg.sender = MessageMember(user_id="system", nickname="系统")
                     system_msg.self_id = self_id or ""
-                    system_msg.session_id = chat_id
+                    system_msg.session_id = raw_id(chat_id)
                     system_msg.message_id = f"system_{int(time.time())}"
 
                     history.append(system_msg)
-                    if len(history) > 500:
-                        history = history[-500:]
-
-                    file_path.parent.mkdir(parents=True, exist_ok=True)
-                    history_dicts = [
-                        ContextManager._message_to_dict(msg) for msg in history
-                    ]
-                    with open(file_path, "w", encoding="utf-8") as f:
-                        json.dump(history_dicts, f, ensure_ascii=False, indent=2)
+                    # 只追加本轮记录，遵守用户配置的每会话上限。
+                    for item in history:
+                        await asyncio.to_thread(
+                            ContextManager._append_message_to_file,
+                            file_path,
+                            ContextManager._message_to_dict(item),
+                        )
+                    await asyncio.to_thread(
+                        ContextManager._trim_messages_in_file,
+                        file_path,
+                        ContextManager._get_effective_storage_limit(),
+                    )
 
                     if debug_mode:
                         logger.info("主动对话系统提示和缓存消息已保存到自定义历史记录")
             except Exception as e:
                 logger.warning(f"保存系统提示到自定义历史失败: {e}")
 
-            # 保存AI回复到自定义历史（用于兼容）
-            # 🔧 只在非重复消息时保存AI回复
-            if not is_duplicate_blocked:
+            # 与官方会话共用同一份保存正文，不能从发送内容重新生成。
+            if not is_duplicate_blocked and bot_message:
                 try:
                     await ContextManager.save_bot_message_by_params(
-                        platform_name=used_platform,
+                        platform_name=used_storage_platform_name,
                         is_private=is_private,
                         chat_id=chat_id,
-                        bot_message_text=generated_content,
+                        bot_message_text=bot_message,
                         self_id=self_id or "bot",
                         context=context,
-                        platform_id=platform_id,
+                        platform_id=used_platform,
                     )
                     if debug_mode:
                         logger.info("AI回复消息已保存到自定义历史记录")
                 except Exception as e:
                     logger.warning(f"保存AI回复到自定义历史失败: {e}")
-            else:
-                if debug_mode:
-                    logger.info(
-                        "[主动对话保存] 跳过保存AI回复到自定义历史（重复消息已拦截）"
-                    )
-
-            logger.info("[主动对话生成] 已将主动对话保存到官方对话系统和自定义历史记录")
+            elif debug_mode:
+                logger.info("[主动对话保存] 回复为空或已被拦截，跳过自定义 AI 历史")
 
             # 🔧 修复并发问题：清空缓存时，只清理已保存的消息，保留处理期间新进来的消息
-            # 使用时间戳过滤，避免清除主动对话处理期间新进来的消息
+            # 只处理本轮快照中的对象，不按时间清空同秒到达的其他消息。
             if success and cached_count_before_clear > 0:
                 if (
                     hasattr(plugin_instance, "pending_messages_cache")
                     and chat_id in plugin_instance.pending_messages_cache
                 ):
-                    # 获取主动对话开始时的时间戳（使用最后一条缓存消息的时间戳作为参考）
-                    # 只清理时间戳 <= 该时间戳的消息
                     if cached_messages_raw:
-                        last_cached_timestamp = max(
-                            msg.get("timestamp", 0) for msg in cached_messages_raw
-                        )
-                        # 保留时间戳晚于最后一条缓存消息的消息（即处理期间新进来的消息）
-                        # 同时保留窗口缓冲消息（由 Phase-2 单独处理）
+                        saved_objects = {id(item) for item in cached_messages_raw}
                         new_cache = [
                             msg
                             for msg in plugin_instance.pending_messages_cache[chat_id]
-                            if msg.get("timestamp", 0) > last_cached_timestamp
+                            if id(msg) not in saved_objects
                             or (
                                 isinstance(msg, dict)
                                 and msg.get("window_buffered", False)
@@ -5641,12 +4846,6 @@ class ProactiveChatManager:
                             logger.info(
                                 f"[主动对话保存] 已清空消息缓存: {cleared_count} 条"
                             )
-                    else:
-                        # 如果没有缓存消息，直接清空
-                        plugin_instance.pending_messages_cache[chat_id] = []
-                        logger.info(
-                            f"[主动对话保存] 已清空消息缓存: {cached_count_before_clear} 条"
-                        )
 
             # ========== 步骤8: 记录和激活临时概率提升 ==========
             cls.record_bot_reply(chat_key, is_proactive=True)

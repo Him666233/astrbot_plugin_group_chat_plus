@@ -3,7 +3,7 @@
 负责调用AI判断是否应该回复消息（读空气功能）
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 
 更新日志 v1.2.0:
 - 新增当前时间与活跃度提示，让AI知道现在是什么时候并据此调整回复倾向
@@ -16,10 +16,14 @@
 import asyncio
 from datetime import datetime
 from typing import List, Optional, Dict, Any, Tuple
-from astrbot.api.all import *
+from ..compat_api.astrbot_api.astrbot_api_main import AstrMessageEvent, Context, logger
 from .ai_response_filter import AIResponseFilter
 from .ai_error_formatter import format_ai_error
+from .ai_fallback import call_ai_with_fallback
 from ._session_guard import sample_guard
+from .identity_prompt import IdentityPromptBuilder
+from .persona_selection import session_persona
+from .group_role_resolver import GroupRoleResolver
 
 # 详细日志开关（与 main.py 同款方式：单独用 if 控制）
 DEBUG_MODE: bool = False
@@ -149,6 +153,7 @@ class DecisionAI:
   - 人格厌恶话题
 
 【特殊标记】：
+  - 每条消息都被大括号 { } 包裹以明确消息边界：{ 独占一行表示消息开始，} 独占一行表示消息结束。大括号内换行不代表消息分隔。
   - 每条消息中的「: 」是系统元数据与用户消息的分界线：「: 」之前是时间、发送者、触发方式等系统信息，「: 」之后是用户发送的消息内容（可能包含图片描述、转发消息解析、@解析等衍生内容）
   - 【@指向说明】：发给别人的，通常不回复（除非明确邀请你参与）
   - [戳一戳提示]："有人在戳你"建议回复，"但不是戳你的"不回复
@@ -298,51 +303,15 @@ class DecisionAI:
             platform_name = effective_umo.split(":", 1)[0]
 
         async def _resolve_current_session_persona() -> Tuple[Optional[dict], str]:
-            conv_mgr = getattr(context, "conversation_manager", None)
-            conversation_persona_id = None
-            if conv_mgr and effective_umo:
+            if effective_umo:
                 try:
-                    curr_cid = await conv_mgr.get_curr_conversation_id(effective_umo)
-                    if curr_cid:
-                        conv = await conv_mgr.get_conversation(effective_umo, curr_cid)
-                        if conv:
-                            conversation_persona_id = getattr(conv, "persona_id", None)
-                except Exception as e:
-                    if DEBUG_MODE:
-                        logger.info(
-                            f"{log_prefix} 通过 conversation_manager 获取 persona_id 失败: {e}"
-                        )
-
-            if (
-                hasattr(persona_mgr, "resolve_selected_persona")
-                and effective_umo
-                and platform_name
-            ):
-                try:
-                    _, persona, _, _ = await persona_mgr.resolve_selected_persona(
-                        umo=effective_umo,
-                        conversation_persona_id=conversation_persona_id,
-                        platform_name=platform_name,
+                    _, persona = await session_persona(
+                        context, effective_umo, platform_name
                     )
-                    if isinstance(persona, dict):
+                    if persona:
                         return persona, "current-session"
-                except Exception as e:
-                    if DEBUG_MODE:
-                        logger.info(
-                            f"{log_prefix} resolve_selected_persona 解析失败: {e}"
-                        )
-
-            if hasattr(persona_mgr, "get_default_persona_v3") and effective_umo:
-                try:
-                    persona = await persona_mgr.get_default_persona_v3(effective_umo)
-                    if isinstance(persona, dict):
-                        return persona, "default-persona"
-                except Exception as e:
-                    if DEBUG_MODE:
-                        logger.info(
-                            f"{log_prefix} get_default_persona_v3 解析失败: {e}"
-                        )
-
+                except Exception as exc:
+                    logger.warning(f"{log_prefix} 获取会话人格失败，使用空人格: {exc}")
             return None, "none"
 
         configured_name = (configured_persona_name or "").strip()
@@ -522,6 +491,15 @@ class DecisionAI:
         # 🆕 判断型AI人格配置
         include_persona: bool = True,
         configured_persona_name: str = "",
+        # 🆕 备用提供商（冗余/Failover）：读空气/主动对话预判断/频率判断三处共用
+        fallback_provider_ids: Optional[List[str]] = None,
+        # 🧬 身份提示配置（从 main.py 实例变量传入，避免重复读取 config）
+        enable_identity_prompt: bool = False,
+        identity_prompt_ai_targets: str = "all_four",
+        identity_prompt_include_group_info: bool = False,
+        enable_group_role_display: bool = False,
+        # 主动对话上下文提示词
+        proactive_reply_context_prompt: str = "",
     ) -> bool:
         """
         调用AI判断是否应该回复
@@ -552,22 +530,8 @@ class DecisionAI:
                     delattr(event, "_decision_ai_error")
                 except Exception:
                     event._decision_ai_error = False
-            # 获取AI提供商
-            if provider_id:
-                provider = context.get_provider_by_id(provider_id)
-                if not provider:
-                    logger.warning(f"无法找到提供商 {provider_id},使用默认提供商")
-                    provider = context.get_using_provider()
-            else:
-                provider = context.get_using_provider()
-
-            if not provider:
-                logger.error("无法获取AI提供商")
-                try:
-                    event._decision_ai_error = True
-                except Exception:
-                    pass
-                return False
+            # AI提供商解析与「主 → 各备用」的重试统一交给 call_ai_with_fallback
+            # 在实际调用处按顺序逐个解析与尝试（见下方）。这里不再提前解析单一提供商。
 
             persona_result = await DecisionAI.resolve_judgment_persona(
                 context=context,
@@ -589,10 +553,7 @@ class DecisionAI:
             proactive_hint = ""
             if is_proactive_reply:
                 # 从配置读取自定义提示词，如果没有配置则使用默认值
-                # 🔧 使用字典键访问替代 config.get()，避免 astrBot 平台多次读取配置的问题
-                custom_prompt = ""
-                if config and "proactive_reply_context_prompt" in config:
-                    custom_prompt = config["proactive_reply_context_prompt"]
+                custom_prompt = proactive_reply_context_prompt
 
                 # 如果配置为空或未设置，使用默认提示词
                 if not custom_prompt or not custom_prompt.strip():
@@ -800,6 +761,45 @@ class DecisionAI:
                     f"如果当前消息内容很少但结合缓存消息能看出明确的对话意图，应倾向于回复。"
                 )
 
+            # ── 身份提示：告诉 AI 当前环境中的账号信息 ──
+            _identity_prompt_block = ""
+            if enable_identity_prompt:
+                _decision_gets_id = identity_prompt_ai_targets in (
+                    "decision_only", "decision_and_reply", "decision_and_proactive", "all_four"
+                )
+                if _decision_gets_id:
+                    _self_id_for_id = str(event.get_self_id() or "")
+                    _self_name_for_id = await IdentityPromptBuilder.resolve_self_name_async(event)
+                    _inc_group = identity_prompt_include_group_info
+                    _gid = str(event.get_group_id() or "")
+                    _gname = None
+                    if _inc_group:
+                        _gname, _gid = await IdentityPromptBuilder.resolve_group_info(
+                            event, group_id=_gid, include_group_info=True
+                        )
+                    # 🆕 解析 bot 自身的群角色（决策AI）
+                    _decision_role = ""
+                    if enable_group_role_display:
+                        try:
+                            _self_id_str = str(_self_id_for_id or "")
+                            if _gid and _self_id_str:
+                                _decision_role = await GroupRoleResolver.resolve_role(
+                                    event, _gid, _self_id_str
+                                )
+                        except Exception:
+                            pass
+                        if not _decision_role:
+                            _decision_role = "身份解析失败"
+                    _identity_prompt_block = IdentityPromptBuilder.build(
+                        self_name=_self_name_for_id,
+                        self_id=_self_id_for_id,
+                        group_name=_gname,
+                        group_id=_gid,
+                        include_group_info=_inc_group,
+                        group_role=_decision_role,  # 🆕
+                        log_prefix="[决策AI-身份提示]",
+                    )
+
             if prompt_mode == "override" and extra_prompt and extra_prompt.strip():
                 custom_prompt = extra_prompt.strip()
                 custom_prompt, protocol_injected = (
@@ -825,6 +825,8 @@ class DecisionAI:
                 )
                 # 覆盖模式下 system_prompt 仅含 persona（用户自定义 prompt 已替代系统指令）
                 combined_system_prompt = persona_prompt
+                if _identity_prompt_block:
+                    combined_system_prompt += _identity_prompt_block
                 if DEBUG_MODE:
                     if protocol_injected:
                         logger.info(
@@ -858,6 +860,10 @@ class DecisionAI:
                         allowed_answers=["yes", "no"],
                     )
 
+                # 身份提示（在结束指令之前，显眼位置）
+                if _identity_prompt_block:
+                    static_instructions += _identity_prompt_block
+
                 # 添加结束指令（静态）
                 static_instructions += DecisionAI.SYSTEM_DECISION_PROMPT_ENDING
 
@@ -887,20 +893,43 @@ class DecisionAI:
                 f"正在调用决策AI判断是否回复（当前发送者：{sender_name or '未知'}，ID:{sender_id}）..."
             )
 
-            # 调用AI,添加超时控制
-            async def call_decision_ai():
+            # 调用AI（支持备用提供商：超时/报错/空响应自动换下一个，每个提供商各自计时）
+            async def _attempt(provider):
                 response = await provider.text_chat(
                     prompt=dynamic_prompt,
                     contexts=[],
                     image_urls=image_urls if image_urls else [],
                     func_tool=None,
                     system_prompt=combined_system_prompt,  # persona + 静态指令
-                    session_id=event.session_id if hasattr(event, "session_id") else "",
+                    session_id=getattr(event, "unified_msg_origin", ""),
                 )
                 return response.completion_text
 
-            # 使用用户配置的超时时间
-            ai_response = await asyncio.wait_for(call_decision_ai(), timeout=timeout)
+            ai_response, _used_provider, _ai_errored = await call_ai_with_fallback(
+                context,
+                provider_id,
+                fallback_provider_ids,
+                _attempt,
+                timeout=timeout,
+                label="读空气AI",
+                umo=getattr(event, "unified_msg_origin", None),
+            )
+
+            if ai_response is None:
+                # 主提供商与所有备用提供商均未成功
+                if _ai_errored:
+                    # 至少一次超时/报错：沿用旧的“超时默认不回复”语义，并置错误标记
+                    logger.warning(
+                        f"读空气AI调用失败（超时/报错，已尝试全部提供商），默认不回复，"
+                        f"可在配置中调整 decision_ai_timeout 或补充 decision_ai_fallback_provider_ids"
+                    )
+                    try:
+                        event._decision_ai_error = True
+                    except Exception:
+                        pass
+                else:
+                    logger.warning("决策AI返回空响应，本轮跳过回复")
+                return False
 
             # 🆕 统一解析协议：先过滤模型原生思考链，再提取自定义推理块，最后归一化 yes/no
             parse_result = AIResponseFilter.parse_decision_response(
@@ -921,8 +950,19 @@ class DecisionAI:
 
             decision_answer = parse_result.get("normalized_answer")
 
-            # 解析AI的回复
-            decision = DecisionAI._parse_decision(decision_answer or "")
+            if not decision_answer:
+                if not ai_response.strip():
+                    logger.warning("决策AI返回空响应，本轮跳过回复")
+                else:
+                    logger.warning("决策AI未给出可识别的判断结果，本轮跳过回复")
+                return False
+
+            decision = DecisionAI._parse_decision(decision_answer)
+
+            if parse_result.get("protocol_followed") is False:
+                outcome = "回复" if decision else "不回复"
+                logger.warning(f"决策AI未按约定格式返回，兼容解析结果为{outcome}")
+                return decision
 
             if decision:
                 logger.info("决策AI判断: 应该回复这条消息 (yes)")
@@ -932,8 +972,9 @@ class DecisionAI:
             return decision
 
         except asyncio.TimeoutError:
+            # call_ai_with_fallback 内部已捕获超时并自动切换备用，此处不应到达
             logger.warning(
-                f"决策AI调用超时（超过 {timeout} 秒），默认不回复，可在配置中调整 decision_ai_timeout 参数"
+                f"决策AI判断阶段发生意外超时（超过 {timeout} 秒），默认不回复"
             )
             try:
                 event._decision_ai_error = True
@@ -959,6 +1000,8 @@ class DecisionAI:
         include_persona: bool = True,
         configured_persona_name: str = "",
         context_label: str = "通用AI调用",
+        # 🆕 备用提供商（冗余/Failover）：与读空气共用 decision_ai_fallback_provider_ids
+        fallback_provider_ids: Optional[List[str]] = None,
     ) -> str:
         """
         通用AI调用方法（供其他模块使用）
@@ -976,18 +1019,8 @@ class DecisionAI:
             AI的回复文本，失败返回空字符串
         """
         try:
-            # 获取AI提供商
-            if provider_id:
-                provider = context.get_provider_by_id(provider_id)
-                if not provider:
-                    logger.warning(f"无法找到提供商 {provider_id},使用默认提供商")
-                    provider = context.get_using_provider()
-            else:
-                provider = context.get_using_provider()
-
-            if not provider:
-                logger.error("无法获取AI提供商")
-                return ""
+            # AI提供商解析与「主 → 各备用」的重试统一交给 call_ai_with_fallback
+            # 在实际调用处按顺序逐个解析与尝试（见下方）。这里不再提前解析单一提供商。
 
             persona_result = await DecisionAI.resolve_judgment_persona(
                 context=context,
@@ -998,20 +1031,31 @@ class DecisionAI:
             )
             persona_prompt = persona_result.get("system_prompt", "") or ""
 
-            # 调用AI
-            async def _call_ai():
+            # 调用AI（支持备用提供商：超时/报错/空响应自动换下一个，每个提供商各自计时）
+            async def _attempt(provider):
                 response = await provider.text_chat(
                     prompt=prompt,
                     contexts=[],
                     image_urls=[],
                     func_tool=None,
                     system_prompt=persona_prompt,
-                    session_id=event.session_id if hasattr(event, "session_id") else "",
+                    session_id=getattr(event, "unified_msg_origin", ""),
                 )
                 return response.completion_text
 
-            # 使用超时控制
-            ai_response = await asyncio.wait_for(_call_ai(), timeout=timeout)
+            ai_response, _used_provider, _ai_errored = await call_ai_with_fallback(
+                context,
+                provider_id,
+                fallback_provider_ids,
+                _attempt,
+                timeout=timeout,
+                label=context_label,
+                umo=getattr(event, "unified_msg_origin", None),
+            )
+
+            if ai_response is None:
+                # 主提供商与所有备用提供商均失败（超时/报错/空响应），沿用旧行为返回空字符串
+                return ""
 
             # 🆕 v1.1.2: 过滤AI响应中的思考链标记
             ai_response = AIResponseFilter.filter_thinking_chain(ai_response)
@@ -1019,7 +1063,8 @@ class DecisionAI:
             return ai_response or ""
 
         except asyncio.TimeoutError:
-            logger.warning(f"[{context_label}] AI调用超时（超过 {timeout} 秒）")
+            # call_ai_with_fallback 内部已捕获超时并自动切换备用，此处不应到达
+            logger.warning(f"[{context_label}] AI调用意外报超时（超过 {timeout} 秒）")
             return ""
         except Exception as e:
             logger.error(format_ai_error(e, context_label))
