@@ -10,20 +10,23 @@
 - 详细的保存日志便于调试
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 from typing import List, Dict, Any, Optional
 from pathlib import Path
-from astrbot.api.all import *
+from ...compat_api.astrbot_api.astrbot_api_main import (
+    AstrBotMessage, AstrMessageEvent, MessageMember, MessageType, logger,
+)
 from astrbot.api.message_components import Plain
 import json
 import asyncio
 from datetime import datetime
-from ._session_guard import guard_session
+from .private_chat_session_guard import guard_session
 
 # 导入群聊 ContextManager 的历史截止时间戳机制（共享同一份持久化数据）
 from ...utils.context_manager import ContextManager as _GroupContextManager
+from ...utils.identity_prompt import IdentityPromptBuilder
 
 # 导入 MessageCleaner（延迟导入以避免循环依赖）
 from typing import TYPE_CHECKING
@@ -153,9 +156,37 @@ class ContextManager:
             # 返回最小字典
             return {"message_str": "", "timestamp": 0}
 
+    # 多模态 block type → 中文标签映射
+    _BLOCK_TYPE_LABEL: dict = {
+        "image": "图片",
+        "image_url": "图片",
+        "input_image": "图片",
+        "audio": "语音",
+        "input_audio": "语音",
+        "record": "语音",
+        "video": "视频",
+        "file": "文件",
+    }
+
+    @staticmethod
+    def _extract_block_file_info(block: dict) -> str:
+        """从 content block 的 data 字段中提取文件路径/URL/名称。"""
+        data = block.get("data", {})
+        if not isinstance(data, dict):
+            return ""
+        for key in ("file", "url", "path", "name", "file_name"):
+            val = data.get(key)
+            if val and str(val).strip():
+                return str(val).strip()
+        return ""
+
     @staticmethod
     def _content_block_to_text(block: Any) -> tuple[str, bool]:
-        """提取单个 content block 的文本，并标记是否为非文本块。"""
+        """提取单个 content block 的文本，并标记是否为非文本块。
+
+        改进：对已知多模态类型（video/audio/file），尝试从 data 中提取
+        文件路径/URL，生成带路径信息的占位符而非空文本。
+        """
         if block is None:
             return "", False
 
@@ -187,19 +218,16 @@ class ContextManager:
             if nested_text:
                 return nested_text, False
 
-        if block_type in {
-            "image",
-            "image_url",
-            "input_image",
-            "audio",
-            "input_audio",
-            "file",
-            "video",
-        }:
-            return "", True
+        # 已知多模态类型：尝试提取文件信息，保留到占位符中
+        label = ContextManager._BLOCK_TYPE_LABEL.get(block_type)
+        if label:
+            file_info = ContextManager._extract_block_file_info(block)
+            if file_info:
+                return f"[{label}: {file_info}]", True
+            return f"[{label}]", True
 
         if block_type:
-            return "", True
+            return f"[{block_type}]", True
 
         return str(block), False
 
@@ -225,28 +253,20 @@ class ContextManager:
 
         if isinstance(content, list):
             text_parts = []
-            has_non_text = False
-            only_image_blocks = bool(content)
+            non_text_labels = []  # 收集非文本块的类型标签
 
             for item in content:
                 text, item_has_non_text = ContextManager._content_block_to_text(item)
                 if text:
                     text_parts.append(text)
-                    only_image_blocks = False
                 if item_has_non_text:
-                    has_non_text = True
-                    if not (
-                        isinstance(item, dict)
-                        and "image" in str(item.get("type", "") or "").lower()
-                    ):
-                        only_image_blocks = False
-                elif not isinstance(item, dict):
-                    only_image_blocks = False
+                    non_text_labels.append(text or "[多模态消息]")
 
             if text_parts:
                 return "".join(text_parts)
-            if has_non_text:
-                return "[图片]" if only_image_blocks else "[多模态消息]"
+            # 所有块都是非文本：返回收集到的类型标签（如 [视频]/[语音]/[文件]）
+            if non_text_labels:
+                return "".join(non_text_labels)
             return ""
 
         return str(content)
@@ -1922,10 +1942,9 @@ class ContextManager:
                     # 尝试获取机器人的真实昵称
                     bot_nickname = "AI"
                     try:
-                        if hasattr(event, "get_self_name") and callable(
-                            event.get_self_name
-                        ):
-                            bot_nickname = event.get_self_name() or "AI"
+                        _resolved_name = await IdentityPromptBuilder.resolve_self_name_async(event)
+                        if _resolved_name:
+                            bot_nickname = _resolved_name
                     except Exception:
                         pass
 

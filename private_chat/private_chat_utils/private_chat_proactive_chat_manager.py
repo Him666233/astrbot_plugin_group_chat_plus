@@ -10,7 +10,7 @@
 6. 失败处理和冷却机制
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 
 v1.2.0 更新：
 - 支持其他插件的 on_llm_request 钩子注入（如 emotionai）
@@ -827,9 +827,7 @@ class ProactiveChatManager:
             if recent_content and content_clean == recent_content.strip():
                 if cls._debug_mode:
                     logger.warning(
-                        f"🚫 [主动对话-重复检测] 检测到与最近回复重复，将拦截发送\n"
-                        f"  最近回复: {recent_content[:100]}...\n"
-                        f"  当前内容: {content_clean[:100]}..."
+                        f"[主动对话-重复检测] 已拦截与最近回复相同的消息（{len(content_clean)} 字符）"
                     )
                 return True
 
@@ -4380,8 +4378,7 @@ class ProactiveChatManager:
                     logger.warning("[主动对话生成] AI未生成有效内容")
                     return
 
-                generated_content = completion_result.completion_text.strip()
-                original_generated_content = generated_content
+                source_content = completion_result.completion_text.strip()
 
                 timeout_warning = cls._proactive_generation_timeout_warning
                 if _generation_elapsed > timeout_warning:
@@ -4394,7 +4391,7 @@ class ProactiveChatManager:
                     )
 
                 logger.info(
-                    f"✅ [主动对话生成] AI成功生成内容，长度: {len(generated_content)} 字符"
+                    f"✅ [主动对话生成] AI成功生成内容，长度: {len(source_content)} 字符"
                 )
             except Exception as e:
                 logger.error(f"{format_ai_error(e, '私信-主动对话生成')}")
@@ -4405,12 +4402,10 @@ class ProactiveChatManager:
 
             # ========== 🆕 v1.2.0: 应用输出内容过滤（独立于保存过滤，与普通回复流程一致）==========
             # 输出过滤：控制发送给用户的内容
-            filtered_generated_content = generated_content
+            output_content = source_content
             try:
                 if cls._content_filter:
-                    filtered_generated_content = cls._content_filter.process_for_output(
-                        generated_content
-                    )
+                    output_content = cls._content_filter.process_for_output(source_content)
                 elif (
                     cls._enable_output_content_filter
                     and cls._output_content_filter_rules
@@ -4418,38 +4413,34 @@ class ProactiveChatManager:
                     # 冗余设计：如果没有共享过滤器实例，使用静态方法直接过滤
                     from .private_chat_content_filter import ContentFilter
 
-                    filtered_generated_content = ContentFilter.filter_for_output(
-                        generated_content,
+                    output_content = ContentFilter.filter_for_output(
+                        source_content,
                         cls._enable_output_content_filter,
                         cls._output_content_filter_rules,
                     )
             except Exception as e:
                 logger.error(
-                    f"[主动对话-输出过滤] 过滤时发生异常，将使用原始内容: {e}",
-                    exc_info=True,
+                    f"[主动对话-输出过滤] 过滤异常，跳过本次发送（{type(e).__name__}）"
                 )
-                filtered_generated_content = generated_content
+                return
 
-            if filtered_generated_content != generated_content:
+            if output_content != source_content:
                 logger.info(
-                    f"[主动对话-输出过滤] 已过滤AI回复，原长度: {len(generated_content)}, 过滤后: {len(filtered_generated_content)}"
+                    f"[主动对话-输出过滤] 已过滤AI回复，原长度: {len(source_content)}, 过滤后: {len(output_content)}"
                 )
-                generated_content = filtered_generated_content
 
-            # 检查过滤后是否为空
-            if not generated_content.strip():
+            if not output_content.strip():
                 logger.info("[主动对话-输出过滤] 过滤后内容为空，跳过发送")
                 return
 
-            # 🔧 保存原始内容（未添加错字），用于重复检测和缓存
-            original_generated_content = generated_content
+            # 去重使用输出过滤后的正文，错字和 @ 转换只改变实际发送的消息。
+            send_content = output_content
 
             # ========== 步骤5.6: 🔄 重复消息检测（必须在错字模拟之前）==========
             # 检查生成的内容是否与最近发送的消息重复
             # 🔧 重要：重复检测只拦截发送，不影响后续流程（临时概率提升等）
-            # 🔧 重要：必须基于原始内容检测，不受错字影响
             is_duplicate_blocked = False
-            if cls.check_duplicate_message(chat_key, original_generated_content):
+            if cls.check_duplicate_message(chat_key, output_content):
                 logger.warning(
                     f"🚫 [主动对话] 群{chat_key} - 检测到重复消息，已拦截发送（但后续流程继续执行）"
                 )
@@ -4467,21 +4458,20 @@ class ProactiveChatManager:
                     ):
                         processed_content = (
                             plugin_instance.typo_generator.process_reply(
-                                generated_content
+                                send_content
                             )
                         )
-                        if processed_content != generated_content:
+                        if processed_content != send_content:
                             if debug_mode:
                                 logger.info(
-                                    f"[主动对话-错字模拟] 已添加错字，原长度: {len(generated_content)}, "
+                                    f"[主动对话-错字模拟] 已添加错字，原长度: {len(send_content)}, "
                                     f"处理后: {len(processed_content)}"
                                 )
-                            generated_content = processed_content  # 更新发送的内容
-                            # 注意：original_generated_content保持不变，用于缓存
+                            send_content = processed_content  # 更新发送的内容
             except Exception as e:
                 logger.error(f"[主动对话-错字模拟] 处理时发生异常: {e}", exc_info=True)
 
-            # ========== 步骤5.8: 🆕 应用延迟模拟（基于原始内容长度）==========
+            # ========== 步骤5.8: 🆕 应用延迟模拟（基于实际输出正文）==========
             try:
                 if (
                     hasattr(plugin_instance, "typing_simulator_enabled")
@@ -4497,7 +4487,7 @@ class ProactiveChatManager:
                         _typing_start = time.time()
                         # 延迟基于原始内容长度计算
                         await plugin_instance.typing_simulator.simulate_if_needed(
-                            original_generated_content
+                            output_content
                         )
                         _typing_elapsed = time.time() - _typing_start
 
@@ -4542,7 +4532,7 @@ class ProactiveChatManager:
                             pass
                         # 尝试将 [at:QQ号] 标签转换为真实的 At 组件
                         at_converted, message_chain = cls.convert_at_tags_to_components(
-                            generated_content,
+                            send_content,
                             platform_id,
                             debug_mode,
                             platform_name_for_at,
@@ -4553,7 +4543,7 @@ class ProactiveChatManager:
                             )
                     else:
                         # 未启用 @ 转换，直接使用纯文本消息链
-                        message_chain = MessageChain().message(generated_content)
+                        message_chain = MessageChain().message(send_content)
                 except Exception as e:
                     logger.error(
                         f"[主动对话发送] 群{chat_key} - 构造消息链失败: {e}",
@@ -4561,7 +4551,7 @@ class ProactiveChatManager:
                     )
                     # 🆕 v1.2.0: 如果转换失败，尝试使用原始文本消息链
                     try:
-                        message_chain = MessageChain().message(generated_content)
+                        message_chain = MessageChain().message(send_content)
                         logger.info("[主动对话发送] 已回退到纯文本消息链")
                     except Exception as fallback_e:
                         logger.error(
@@ -4663,24 +4653,13 @@ class ProactiveChatManager:
                 )
 
                 # 🔄 记录已发送的回复（用于后续重复检测）
-                # 🔧 重要：记录原始内容（未添加错字），确保重复检测有效
-                cls.record_proactive_reply(chat_key, original_generated_content)
+                cls.record_proactive_reply(chat_key, output_content)
             else:
                 # 重复消息被拦截，跳过发送但记录日志
                 if debug_mode:
                     logger.info(
                         "[主动对话-步骤6] 跳过发送（重复消息已拦截），继续后续流程"
                     )
-
-            # 🆕 保存本次主动对话内容，用于下次重试时提醒AI
-            # 🔧 即使是重复消息被拦截，也保存内容用于重试场景
-            # 🔧 重要：保存原始内容（未添加错字），用于重试时的上下文
-            state["last_proactive_content"] = original_generated_content
-            if debug_mode:
-                logger.info(
-                    f"💾 [主动对话-保存内容] 群{chat_key} - "
-                    f"已保存本次主动对话内容（{len(original_generated_content)}字符），用于重试场景"
-                )
 
             # ========== 步骤7: 保存历史（使用官方对话系统，与主动回复逻辑一致）==========
             # 🔧 如果是重复消息被拦截，跳过保存AI消息，但用户消息/提示词仍然保存
@@ -4724,52 +4703,43 @@ class ProactiveChatManager:
                 # 移除记忆部分
                 user_message = user_message.split("=== 背景信息 ===")[0].strip()
 
-            # 清理AI回复（确保不包含系统提示词）
-            bot_message = (
-                MessageCleaner.clean_message(generated_content) or generated_content
-            )
-
-            # 🆕 v1.2.0: 应用保存内容过滤（独立于输出过滤，与普通回复流程一致）
-            # ⚠️ 注意：保存时不包含错字，保持原始内容
-            # 这样确保：
-            # 1. 错字和延迟仅影响显示效果，不改变AI的上下文认知
-            # 2. 重复检测基于原始内容（不含错字和过滤）
-            # 保存过滤：控制保存到历史记录的内容
-            bot_message_to_save = bot_message
+            # 输出和保存各自从模型正文开始，保存规则不能依赖展示结果。
+            filtered_history = source_content
             try:
                 if cls._content_filter:
-                    bot_message_to_save = cls._content_filter.process_for_save(
-                        bot_message
-                    )
+                    filtered_history = cls._content_filter.process_for_save(source_content)
                 elif cls._enable_save_content_filter and cls._save_content_filter_rules:
                     # 冗余设计：如果没有共享过滤器实例，使用静态方法直接过滤
                     from .private_chat_content_filter import ContentFilter
 
-                    bot_message_to_save = ContentFilter.filter_for_save(
-                        bot_message,
+                    filtered_history = ContentFilter.filter_for_save(
+                        source_content,
                         cls._enable_save_content_filter,
                         cls._save_content_filter_rules,
                     )
             except Exception as e:
                 logger.error(
-                    f"[主动对话-保存过滤] 过滤时发生异常，将使用原始内容: {e}",
-                    exc_info=True,
+                    f"[主动对话-保存过滤] 过滤异常，跳过本条 AI 历史（{type(e).__name__}）"
                 )
-                bot_message_to_save = bot_message
+                filtered_history = ""
 
-            if bot_message_to_save != bot_message:
+            if filtered_history != source_content:
                 logger.info(
-                    f"[主动对话-保存过滤] 已过滤AI回复，原长度: {len(bot_message)}, 过滤后: {len(bot_message_to_save)}"
+                    f"[主动对话-保存过滤] 已过滤AI回复，原长度: {len(source_content)}, 过滤后: {len(filtered_history)}"
                 )
-                bot_message = bot_message_to_save
-            else:
-                bot_message = bot_message_to_save
+            # 清理系统提示时只允许回退到过滤后的文本，不能恢复已删除的内容。
+            bot_message = (
+                MessageCleaner.clean_message(filtered_history) or filtered_history.strip()
+            )
+
+            # 重试内容会进入下次提示并落盘，复用无身份前缀的保存结果。
+            if not is_duplicate_blocked:
+                state["last_proactive_content"] = bot_message or None
 
             if debug_mode:
                 logger.info(
-                    f"[主动对话保存] 用户消息（清理后）: {user_message[:100]}..."
+                    f"[主动对话保存] 提示词长度: {len(user_message)}，AI 回复长度: {len(bot_message)}"
                 )
-                logger.info(f"[主动对话保存] AI回复（清理后）: {bot_message[:100]}...")
 
             # 获取conversation_manager
             cm = context.conversation_manager
@@ -4996,14 +4966,14 @@ class ProactiveChatManager:
                 )
 
             # 再添加主动对话的系统提示词和AI回复
-            # 🔧 系统提示词始终保存，AI回复只在非重复时保存
+            # 保存过滤清空 AI 正文时，仍按原有流程转正缓存并保留主动提示。
             history_list.append({"role": "user", "content": user_message})
-            if not is_duplicate_blocked:
+            if not is_duplicate_blocked and bot_message:
                 history_list.append({"role": "assistant", "content": bot_message})
 
             if debug_mode:
                 logger.info(
-                    f"[主动对话保存] 准备保存，缓存转正{len(cached_messages_to_convert)}条 + 主动对话2条，总计 {len(history_list)} 条"
+                    f"[主动对话保存] 准备保存，缓存转正{len(cached_messages_to_convert)}条，总计 {len(history_list)} 条"
                 )
 
             # 使用官方API保存（与主动回复逻辑一致）
@@ -5124,15 +5094,14 @@ class ProactiveChatManager:
             except Exception as e:
                 logger.warning(f"保存系统提示到自定义历史失败: {e}")
 
-            # 保存AI回复到自定义历史（用于兼容）
-            # 🔧 只在非重复消息时保存AI回复
-            if not is_duplicate_blocked:
+            # 与官方会话共用同一份保存正文，不能从发送内容重新生成。
+            if not is_duplicate_blocked and bot_message:
                 try:
                     await ContextManager.save_bot_message_by_params(
                         platform_name=used_platform,
                         is_private=is_private,
                         chat_id=chat_id,
-                        bot_message_text=generated_content,
+                        bot_message_text=bot_message,
                         self_id=self_id or "bot",
                         context=context,
                         platform_id=platform_id,
@@ -5141,13 +5110,8 @@ class ProactiveChatManager:
                         logger.info("AI回复消息已保存到自定义历史记录")
                 except Exception as e:
                     logger.warning(f"保存AI回复到自定义历史失败: {e}")
-            else:
-                if debug_mode:
-                    logger.info(
-                        "[主动对话保存] 跳过保存AI回复到自定义历史（重复消息已拦截）"
-                    )
-
-            logger.info("[主动对话生成] 已将主动对话保存到官方对话系统和自定义历史记录")
+            elif debug_mode:
+                logger.info("[主动对话保存] 回复为空或已被拦截，跳过自定义 AI 历史")
 
             # 🔧 修复并发问题：清空缓存时，只清理已保存的消息，保留处理期间新进来的消息
             # 使用时间戳过滤，避免清除主动对话处理期间新进来的消息

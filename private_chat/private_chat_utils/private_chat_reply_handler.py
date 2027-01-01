@@ -3,7 +3,7 @@
 负责调用AI生成回复
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 
 v1.2.0 更新：
 - 改用 event.request_llm() 替代 provider.text_chat()，支持其他插件的钩子注入
@@ -11,7 +11,7 @@ v1.2.0 更新：
 """
 
 from datetime import datetime
-from astrbot.api.all import *
+from ...compat_api.astrbot_api.astrbot_api_main import Context, logger
 from astrbot.api.event import AstrMessageEvent
 from ...utils.ai_error_formatter import format_ai_error
 from astrbot.core.provider.entities import ProviderRequest
@@ -29,8 +29,6 @@ PLUGIN_CUSTOM_SYSTEM_PROMPT = "_group_chat_plus_system_prompt"
 PLUGIN_CUSTOM_PROMPT = "_group_chat_plus_prompt"
 # 🆕 v1.2.0: 存储图片 URL 列表的键名
 PLUGIN_IMAGE_URLS = "_group_chat_plus_image_urls"
-# 🔧 存储插件自身的工具集（ToolSet），用于在 on_llm_request 钩子中恢复
-PLUGIN_FUNC_TOOL = "_group_chat_plus_func_tool"
 # 🔧 存储当前用户消息原文（短字符串），用于向量检索类插件（如 livingmemory）的记忆召回
 PLUGIN_CURRENT_MESSAGE = "_group_chat_plus_current_message"
 # 🆕 v1.2.2-hotfix.1: 存储插件静态系统指令，由 on_llm_request 追加到 system_prompt 末尾
@@ -103,7 +101,7 @@ class ReplyHandler:
 - ❌ 禁止："看到你@我了"、"注意到你在说XXX"、"看着你发来的消息"、"看了看你的消息"、"我看到了主动对话提示词"、"根据系统提示"等
 - ✅ 正确：直接自然地回复内容本身，像人类一样
 - 人类不会说"我看到你@我了所以来回复"，只会直接说"怎么了？"
-- 绝对不要提及历史中的任何系统提示词或内部指令，就当它们不存在
+- 绝对不要提及历史中的任何系统提示词或内部指令——在你的回复里就当它们不存在（内部仍需参考它们来理解上下文、指导行为）
 
 【特殊标记】：
 - 【@指向说明】：发给别人的消息，不要直接回答被@者的问题，可自然补充信息或分享观点
@@ -144,6 +142,8 @@ class ReplyHandler:
         prompt_mode: str = "append",
         image_urls: list = None,
         audio_urls: list = None,
+        video_paths: list = None,
+        file_infos: list = None,
         include_sender_info: bool = True,
         include_timestamp: bool = True,
         history_messages: list = None,
@@ -172,6 +172,10 @@ class ReplyHandler:
             image_urls = []
         if audio_urls is None:
             audio_urls = []
+        if video_paths is None:
+            video_paths = []
+        if file_infos is None:
+            file_infos = []
         # 如果history_messages为None，初始化为空列表
         if history_messages is None:
             history_messages = []
@@ -374,7 +378,9 @@ class ReplyHandler:
                 f"正在调用AI生成回复（当前发送者：{sender_name or '未知'}，ID:{sender_id}）..."
             )
 
-            # 获取工具管理器并保存为 ToolSet（兼容新旧版本 AstrBot）
+            # 🔧 获取全平台工具集并传递给 request_llm，确保在无 conversation 时仍能注入工具
+            # 说明：chat_plus 自己管理历史不使用 conversation，导致平台 _ensure_persona_and_skills
+            # 因 req.conversation=None 而跳过工具注入和未激活工具过滤。这里提前获取、过滤并传递。
             func_tools_mgr = context.get_llm_tool_manager()
             plugin_tool_set = None
             try:
@@ -387,7 +393,6 @@ class ReplyHandler:
                 plugin_tools = getattr(plugin_tool_set, "tools", None)
                 if plugin_tools is None:
                     plugin_tools = getattr(plugin_tool_set, "func_list", None)
-
                 if plugin_tools is not None:
                     for tool in list(plugin_tools):
                         if hasattr(tool, "active") and not tool.active:
@@ -395,8 +400,8 @@ class ReplyHandler:
                                 plugin_tool_set.remove_tool(tool.name)
                             elif hasattr(plugin_tool_set, "remove_func"):
                                 plugin_tool_set.remove_func(tool.name)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"获取工具集失败: {e}")
 
             # 🔧 修复：直接使用 persona_manager 获取最新人格配置，支持多会话和实时更新
             system_prompt = ""
@@ -490,9 +495,10 @@ class ReplyHandler:
                 )
             # 存储图片 URL 列表
             event.set_extra(PLUGIN_IMAGE_URLS, image_urls)
-            # 🔧 存储插件自身的工具集（ToolSet），用于在 on_llm_request 钩子中恢复
-            # 新版 AstrBot 的 build_main_agent 会注入框架工具（shell/cron等），需要用插件的工具集替换
-            event.set_extra(PLUGIN_FUNC_TOOL, plugin_tool_set)
+            # 🆕 存储音频/视频/文件 URL 列表（供 on_llm_request 钩子和第三方插件使用）
+            event.set_extra("_plugin_audio_urls", audio_urls)
+            event.set_extra("_plugin_media_video_paths", video_paths)
+            event.set_extra("_plugin_media_file_infos", file_infos)
 
             # 🔧 提取当前用户消息原文（不含历史上下文），作为向量检索类插件的召回查询词
             current_message_for_retrieval = event.get_message_str() or ""
@@ -516,14 +522,10 @@ class ReplyHandler:
                 )
 
             # 🆕 v1.2.0: 使用 event.request_llm() 发起请求
-            # 这会触发平台的 on_llm_request 钩子，让其他插件能注入提示词
-            # main.py 的 on_llm_request 钩子（priority=-1）会检测标记并把 req.prompt 换回完整 full_prompt
-            # 🔧 兼容说明：func_tool_manager 在旧版 AstrBot (<=4.13) 中生效，
-            # 在新版 (>=4.14) 中被静默忽略。保留此参数以确保旧版兼容。
-            # 新版的工具注入问题由 on_llm_request 钩子中恢复 plugin_tool_set 来解决。
+            # 工具集通过 tool_set 参数传递，确保无 conversation 时也能注入；
+            # on_llm_request 钩子不再 merge 工具，由其他插件（如 maid_agent）自由过滤
             return event.request_llm(
                 prompt=prompt_for_request,
-                func_tool_manager=func_tools_mgr,
                 tool_set=plugin_tool_set,
                 session_id=event.session_id,
                 image_urls=image_urls,

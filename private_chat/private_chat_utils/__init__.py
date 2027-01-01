@@ -3,7 +3,7 @@
 导出所有工具类供私信主模块使用
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 from .private_chat_message_processor import MessageProcessor

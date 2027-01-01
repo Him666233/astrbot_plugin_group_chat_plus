@@ -1,328 +1,171 @@
 # AstrBot 桌面端兼容说明
 
-> 本文档说明 **Group Chat Plus 插件** 在 AstrBot 桌面端（Desktop Edition）与标准版之间的差异，以及已知的兼容性问题与解决方案。
+> 自 V1.2.4 起，Chat Plus 1.0 系列进入维护阶段。后续更新仅限于缺陷修复、安全维护和平台适配，不再新增功能。2.0 重构版接替 1.0 成为主线版本。
+
+标准版与桌面版共用同一份插件。本文对照 AstrBot 核心和 Desktop 4.30.5 的源码编写。
 
 [← 返回 README](../README.md) | [深度指南与常见问题](ARCHITECTURE.md) | [配置项参考](CONFIG_REFERENCE.md) | [消息工作流程](MESSAGE_WORKFLOW.md) | [项目结构](PROJECT_STRUCTURE.md)
 
----
+## 桌面端与标准版
 
-## 目录
+日常修改配置、重置插件会话或清理图片缓存，只需重载 Chat Plus。桌面客户端和普通部署都使用 AstrBot 的插件管理器。需要更新桌面客户端或重启托管后端时，请使用桌面客户端提供的操作。
 
-1. [桌面端 vs 标准版概览](#桌面端-vs-标准版概览)
-2. [路径差异](#路径差异)
-3. [重启机制差异（核心兼容问题）](#重启机制差异)
-4. [环境变量差异](#环境变量差异)
-5. [Web 面板注意事项](#web-面板注意事项)
-6. [插件安装与更新](#插件安装与更新)
-7. [故障排除](#故障排除)
+桌面客户端有自己的管理界面。Chat Plus 面板运行在 AstrBot 后端进程中，用浏览器单独打开。它不加载桌面插件界面扩展，也不复用桌面会话或平台免登录状态。首次使用可先保持默认端口。
 
----
+| 入口 | 默认本机访问地址 | 用途 |
+|---|---|---|
+| AstrBot Desktop 管理界面 | `http://127.0.0.1:6185/` | 安装依赖、调整插件开关、面板监听和二次验证 |
+| Chat Plus 面板 | `http://127.0.0.1:1451/` | 查看会话、修改允许在线编辑的配置，例如群聊名单。默认关闭 |
 
-## 桌面端 vs 标准版概览
-
-| 对比项 | 标准版 | 桌面端 |
-|--------|--------|--------|
-| **运行方式** | `python main.py` 或 Docker/systemd | Tauri 桌面应用托管 Python 子进程 |
-| **进程管理** | 用户自行管理（手动/容器/守护进程） | Tauri 自动管理后端生命周期 |
-| **数据根目录** | 当前工作目录 或 `$ASTRBOT_ROOT` | 默认 `~/.astrbot`（由 Tauri 设置） |
-| **Python 环境** | 用户自行安装的 Python | 桌面端内置 CPython 3.12（打包模式） |
-| **WebUI** | 需单独安装或指定路径 | 内置打包，自动加载 |
-| **更新机制** | 手动 / pip / uv | 内置 Tauri Updater（支持 stable/nightly） |
-| **网络绑定** | 用户可配置任意地址 | 默认 `127.0.0.1:6185`（仅本地） |
-| **日志** | 单一后端日志 | 分离为 `desktop.log` + `backend.log` |
-| **桌面端标识** | 无 | 环境变量 `ASTRBOT_DESKTOP_CLIENT=1` |
-
----
+| 要查的内容 | 位置 |
+|---|---|
+| 插件配置、数据和临时密码 | [路径差异](#路径差异) |
+| 保存后何时生效、重载失败如何处理 | [重启机制差异](#重启机制差异) |
+| 桌面端识别和手动覆盖 | [环境变量差异](#环境变量差异) |
+| 面板日志提示端口冲突 | [端口冲突处理](#端口冲突处理) |
+| 首次登录、二次验证、IP 与代理 | [Web 面板注意事项](#web-面板注意事项) |
+| 插件升级和数据迁移 | [插件安装与更新](#插件安装与更新) |
+| 常见异常 | [故障排除](#故障排除) |
 
 ## 路径差异
 
-### 标准版路径结构
+### 找到实际数据根目录
 
-```
-<AstrBot 源码目录>/          （通常是 git clone 的位置）
-├── main.py
-├── astrbot/
-└── data/
-    ├── cmd_config.json
-    ├── plugins/              ← 插件源码
-    ├── plugin_data/          ← 插件数据
-    ├── config/
-    ├── temp/
-    └── site-packages/
-```
+AstrBot 4.30.5 的 `astrbot/core/utils/astrbot_path.py` 按以下顺序选择运行根目录 `<root>`。
 
-工作目录 = AstrBot 源码根目录，所有 `data/` 路径都相对于此。
+1. 有非空 `ASTRBOT_ROOT` 时使用它指定的路径。容器部署还需核对宿主机挂载目录。
+2. 未指定且 `ASTRBOT_DESKTOP_CLIENT=1` 时使用当前用户家目录下的 `.astrbot`。
+3. 其余情况下使用后端进程的当前工作目录。通过启动器或服务启动时，这个目录可能与源码目录不同。
 
-### 桌面端路径结构
+默认桌面根目录通常为 Windows 的 `C:\Users\<用户名>\.astrbot`、macOS 的 `/Users/<用户名>/.astrbot` 或 Linux 的 `/home/<用户名>/.astrbot`。插件和配置位于它的 `data` 子目录。不要在客户端安装目录里修改随安装包分发的后端代码。
 
-```
-~/.astrbot/                   （ASTRBOT_ROOT，由 Tauri 设置）
-├── data/
-│   ├── cmd_config.json
-│   ├── plugins/              ← 插件源码
-│   │   └── astrbot_plugin_group_chat_plus/
-│   ├── plugin_data/          ← 插件数据
-│   │   └── astrbot_plugin_group_chat_plus/
-│   ├── config/
-│   ├── temp/
-│   └── site-packages/
-└── logs/
-    ├── desktop.log           ← Tauri 桌面端日志
-    └── backend.log           ← AstrBot 后端日志
+### 区分配置文件和运行数据
+
+以下示例按插件目录名与 `metadata.yaml` 的 `name` 均为 `astrbot_plugin_group_chat_plus` 展示。
+
+```text
+<root>/data/
+├── plugins/astrbot_plugin_group_chat_plus/          插件程序、配置定义和 Web 静态资源
+├── config/astrbot_plugin_group_chat_plus_config.json   AstrBot 保存的插件配置
+├── plugin_data/astrbot_plugin_group_chat_plus/       插件运行数据
+│   ├── chat_history/                                启用自定义存储时的历史
+│   ├── history_cutoff.json                          重置后读取历史的截止时间
+│   ├── image_cache/descriptions.jsonl               图片描述缓存
+│   └── web_data/                                    面板认证、会话和访问记录
+│       └── initial_password.txt                     仅在临时密码阶段存在
+└── site-packages/                                   平台第三方依赖目录
 ```
 
-桌面端源码位于打包目录中（不可直接编辑）：
-```
-<Tauri 安装目录>/resources/backend/app/    ← AstrBot 后端源码
-<Tauri 安装目录>/resources/backend/python/ ← 内置 CPython 3.12
-```
+- 平台 `star_manager.py` 按实际安装目录名生成 `<目录名>_config.json`。插件优先使用配置对象的 `config_path`。若该值缺失或为空，4.30.5 使用 `astrbot.core.utils.astrbot_path.get_astrbot_config_path()` 确定目录，仍以实际插件目录名查找配置。启动目录不同、使用自定义 `ASTRBOT_ROOT` 或路径含中文时也应查看这里。
+- `main.py` 使用 `StarTools.get_data_dir()` 取得运行数据目录，再传给 Web 服务。平台以插件元数据名定位该目录。安装目录名与元数据名不同的旧部署，请分别核对两处。
+- `_conf_schema.json` 提供界面定义和默认值。实际的群名单、监听地址、二次验证设置保存在 AstrBot 插件配置中。配置文件和备份可能包含二次验证密钥，请限制访问。Web 下载会排除密钥，不能用作完整恢复副本。
 
-### 对本插件的影响
-
-本插件使用 `StarTools.get_data_dir()` 获取数据目录，**两种部署方式下均能正确获取路径**，无需额外处理。
-
-| 路径类型 | 获取方式 | 标准版 | 桌面端 |
-|----------|----------|--------|--------|
-| 插件数据目录 | `StarTools.get_data_dir()` | `<cwd>/data/plugin_data/astrbot_plugin_group_chat_plus/` | `~/.astrbot/data/plugin_data/astrbot_plugin_group_chat_plus/` |
-| 插件源码目录 | `Path(__file__).parent` | `<cwd>/data/plugins/astrbot_plugin_group_chat_plus/` | `~/.astrbot/data/plugins/astrbot_plugin_group_chat_plus/` |
-| Web 面板静态文件 | `Path(__file__).parent / "web/static"` | 同上相对路径 | 同上相对路径 |
-
-**注意**：如需手动查找插件文件（排查问题），桌面端用户请前往 `~/.astrbot/data/plugins/` 目录。
-
----
+桌面版和普通版都可能为同一张图片分配不同的临时文件名。开启图片描述缓存后，插件按文件内容匹配，沿用上面的 `image_cache/descriptions.jsonl`。迁移时可以一并保留该文件。旧记录若只含已失效的临时路径，下次遇到对应图片时可能需要重新识别。缓存文件只保存标识和描述等信息，不备份原图。
 
 ## 重启机制差异
 
-> **这是桌面端最核心的兼容性差异。**
+### Chat Plus 如何重载
 
-### 标准版重启流程
+`main.py` 中的 `ChatPlus.reload_chat_plus()` 只传入本插件的完整元数据名。AstrBot 4.30.5 提供公开的 `Context.reload_star(name)`，平台将请求交给插件管理器。只有缺少这个可调用入口时，旧版兼容分支才尝试 `context._star_manager.reload(name)`。公开接口报错或返回失败时应查看插件管理日志，插件不会转去重启全平台。
 
-```
-插件调用 POST /api/stat/restart-core
-  → AstrBot 后端收到请求
-  → 终止所有子进程
-  → 调用 os.execv() 替换当前进程（原地重启）
-  → 新进程启动，加载插件
-  → 插件 on_platform_loaded() 发送"重启完成"通知
-```
+| 操作 | 实际行为 |
+|---|---|
+| AstrBot 插件配置页修改 | 保存后确认 Chat Plus 已重新加载。必要时在 AstrBot 的插件管理界面手动重载一次 |
+| 插件 Web 的 `PUT /api/config` | 写入合法的配置更改。常规配置需重载才会用于新消息。独立的 IP 管理接口可实时更新访问模式和名单 |
+| 插件 Web 的 `POST /api/config/reload` | 可同时保存更改。服务端先安排延迟任务并返回，再重载自身，避免请求还在处理时关闭监听端口 |
+| `gcp_reset` / `gcp_reset_here` | 按各自范围清理插件数据、记录历史截止点，并在对应的重载分支重载本插件。平台原有对话和消息表仍保留 |
+| `gcp_clear_image_cache` | 清理插件的图片描述缓存。清理成功后按指令流程重载本插件 |
+| Web 的重置和清缓存指令 | 仅接受 `restart_mode=reload` 或省略该参数。`/api/commands/restart-status` 是插件操作状态接口 |
 
-`os.execv()` 在 Linux/macOS 上是原子的进程替换，非常可靠。
+**收到“正在重载”只说明任务已经安排。** Web 服务会临时断开，重载后的实例可能已重置操作状态。核心设置页会轮询等待服务恢复，默认最多约 35 秒。流程图页保存后可手动刷新。请以插件管理页加载结果、后端日志和重新读取的配置为准。重载失败时，配置可能已经写入磁盘，重置或清理也可能已执行，先核对结果再操作。
 
-### 桌面端重启流程
+### 什么时候使用桌面客户端
 
-桌面端由 Tauri 管理后端进程，实现了三种重启策略：
-
-| 策略 | 条件 | 行为 |
-|------|------|------|
-| **ManagedSkipGraceful** | Windows + 打包模式 + 托管子进程 | 跳过 HTTP API，直接 force-kill → relaunch |
-| **ManagedWithGracefulFallback** | 非 Windows + 托管子进程 | 先尝试 HTTP API → 超时则 force-kill → relaunch |
-| **UnmanagedWithGracefulProbe** | 非托管后端 | 仅尝试 HTTP API → 失败则报错 |
-
-### 潜在问题：插件直接调用重启 API
-
-当本插件通过 `gcp_reset` / `gcp_reset_here` / `gcp_clear_image_cache` 指令或 Web 面板触发重启时，流程如下：
-
-```
-插件 → POST /api/stat/restart-core
-  → AstrBot 后端调用 os.execv()
-  → 【问题点】在 Windows 上，os.execv() 实际是「新建进程 + 退出当前进程」
-  → Tauri 丢失对子进程的跟踪（子进程 PID 变了）
-  → Tauri 可能误判为「后端崩溃」
-  → 可能出现：桌面端显示后端离线 / 自动重启导致双进程 / 无响应
-```
-
-### 插件的兼容处理
-
-本插件（v1.2.2+）已添加完整的桌面端检测与适配机制。详细配置项说明见 [配置项参考 → 桌面端兼容](CONFIG_REFERENCE.md#桌面端兼容)。
-
-#### 检测模式（`desktop_mode` 配置项）
-
-| 模式 | 说明 |
-|------|------|
-| `auto`（默认，推荐） | 多重策略自动检测，首次成功后将检测依据写入 `desktop_detected_env` 配置项 |
-| `force_desktop` | 手动强制桌面端模式，适用于自动检测失败但确实在使用桌面端的情况 |
-| `force_standard` | 手动强制标准版模式，关闭所有桌面端兼容提示 |
-
-#### 自动检测依据（按优先级）
-
-```
-①  环境变量 ASTRBOT_DESKTOP_CLIENT=1         ← 最可靠，桌面端打包模式必设
-②  ASTRBOT_ROOT 指向 ~/.astrbot               ← 桌面端默认数据目录
-③  ASTRBOT_WEBUI_DIR 路径包含 resources       ← 桌面端打包资源特征
-④  PYTHONNOUSERSITE=1 + ASTRBOT_ROOT 同时存在  ← 桌面端环境隔离特征
-```
-
-检测结果自动写入 `desktop_detected_env` 配置项（只读），可在 AstrBot 配置界面或 Web 面板查看。
-
-#### 桌面端模式下的行为
-
-1. **日志警告**：桌面端触发重启时，日志中记录额外警告信息
-2. **用户提示**：重启指令执行后，向聊天发送桌面端专属提示：
-   > ⚠️ 桌面端提示：重启由 Tauri 托管进程管理，如重启后无响应，请通过桌面端托盘菜单手动重启后端。
-3. **Web 面板**：API 响应中包含 `is_desktop` 和 `desktop_info` 字段，前端可据此展示提示
-
-### 桌面端用户操作建议
-
-| 场景 | 建议操作 |
-|------|----------|
-| 执行 `gcp_reset` / `gcp_reset_here` 后无响应 | 桌面端托盘图标 → 右键 → **Restart Backend** |
-| 执行 `gcp_clear_image_cache` 后无响应 | 同上 |
-| Web 面板「保存并重启」后面板断连 | 核心设置页的按钮会**自动轮询等待服务器恢复并刷新页面**，超时（35 秒）则提示手动 F5。流程图页的按钮不主动刷新（方便连续配置多项后统一重启） |
-| 后端状态显示「离线」但插件仍运行 | 桌面端可能丢失了进程跟踪，手动重启即可 |
-
----
+AstrBot 4.30.5 使用 `ASTRBOT_DESKTOP_MANAGED=1` 判断后端是否由桌面客户端托管。`astrbot/core/process_restart.py` 的 `restart_process()` 在托管模式下会拒绝直接重启后端。若整个后端失去响应，请通过桌面客户端恢复后端。普通部署则由原有服务管理器、容器或启动方式处理。插件只需要平台提供的插件管理能力，无需配置 AstrBot 仪表盘账户或调用核心重启接口。
 
 ## 环境变量差异
 
-### 桌面端专属环境变量
+`desktop_mode` 控制插件的运行环境显示。它不会迁移数据、切换监听地址、改变认证规则或要求平台重启。在“桌面端兼容”中保存模式后，插件会重载。选择 `force_desktop` 或 `force_standard` 只覆盖显示模式，下面的“自动检测结果”始终是当前进程实际提供的依据。
 
-| 变量 | 值 | 说明 |
-|------|-----|------|
-| `ASTRBOT_DESKTOP_CLIENT` | `1` | 标识桌面端环境（仅打包模式设置） |
-| `ASTRBOT_ROOT` | `~/.astrbot` | 数据根目录 |
-| `ASTRBOT_WEBUI_DIR` | `<安装目录>/resources/webui` | WebUI 静态文件路径 |
-| `DASHBOARD_HOST` | `127.0.0.1` | 仪表盘绑定地址（默认仅本地） |
-| `DASHBOARD_PORT` | `6185` | 仪表盘端口 |
-| `PYTHONNOUSERSITE` | `1` | 隔离 Python 环境，不加载用户 site-packages |
-| `PYTHONUNBUFFERED` | `1` | 无缓冲输出（保证日志实时性） |
-| `PYTHONUTF8` | `1` | UTF-8 模式 |
+| 启动场景 | 识别依据，按表中顺序检查 | `auto` 的结果 |
+|---|---|---|
+| Desktop 正式打包客户端 | `ASTRBOT_DESKTOP_CLIENT=1`，通常也有托管标记 | 桌面端 |
+| Desktop 托管的源码或自定义后端 | `ASTRBOT_DESKTOP_MANAGED=1` | 桌面端 |
+| 普通源码、容器等部署 | 两个标记均未启用 | 标准版 |
 
-### 对插件的影响
+启动代码见桌面源码 `src-tauri/src/backend/launch.rs` 的 `mark_as_desktop_managed`。插件不会根据家目录、`resources` 目录名或 `PYTHONNOUSERSITE=1` 猜测桌面环境。普通部署即使使用 `~/.astrbot` 也不会因此切到桌面显示。旧版客户端没有官方标记时，可手动选择显示模式。
 
-- **`DASHBOARD_PORT`**：本插件使用此环境变量获取仪表盘端口（优先级高于配置文件），两种模式均兼容
-- **`PYTHONNOUSERSITE`**：桌面端隔离了 Python 环境，插件的依赖必须安装在 AstrBot 的 `site-packages` 目录中
-- **`ASTRBOT_DESKTOP_CLIENT`**：本插件用此变量检测桌面端模式
-
----
+`desktop_detected_env` 只记录命中的标记或 `none`，不再记录本地路径。结果变化时才尝试写回，面板配置查看和下载均使用本次运行结果。即使文件无法写回，也不会沿用上次的检测路径。
 
 ## Web 面板注意事项
 
-### 端口冲突
+### 端口冲突处理
 
-- AstrBot 仪表盘默认端口：`6185`
-- 本插件 Web 面板默认端口：`1451`
+AstrBot 4.30.5 冷启动时先加载插件，再启动平台管理页。管理页还会探测 `127.0.0.1` 上的同一端口。即使当时该端口空闲，插件先占用后也可能让管理页无法启动。
 
-两者端口不同，正常情况下不会冲突。但需注意：
+1. 查看实际平台端口。优先使用 `DASHBOARD_PORT`，其次 `ASTRBOT_DASHBOARD_PORT`，再用全局 `dashboard.port`，默认 `6185`。地址同理，按 `DASHBOARD_HOST`、`ASTRBOT_DASHBOARD_HOST`、`dashboard.host` 的顺序生效。桌面启动器会向子进程传入解析后的设置。
+2. 若提示冲突，进入 **AstrBot 插件管理 → Chat Plus → 配置**，把 `web_panel_port` 改成另一个空闲端口，保存并重载。例如管理页已经使用 `1451`，可将插件面板设为未占用的 `1452`，从本机浏览器访问 `http://127.0.0.1:1452/`。
+3. 检查是否仍有待执行的 `web_panel_reset_password`。端口保护或依赖检查拦截启动时，面板不生成新密码，也不会消费重置请求。如果无需重置，请在修复前取消该选项。
 
-1. **桌面端绑定地址**：AstrBot 仪表盘默认绑定 `127.0.0.1`，本插件 Web 面板默认绑定 `0.0.0.0`
-2. **防火墙**：桌面端环境可能有更严格的防火墙设置
-3. **访问方式**：桌面端用户通常从本机访问，地址为 `http://127.0.0.1:1451`
+两种部署都执行检查。平台管理页已关闭时不预留端口。端口相同且可能命中回环探测或产生绑定冲突时，Chat Plus 会让出端口，群聊照常工作。遇到无法确定的插件主机名时优先保留管理入口，建议使用不同端口。其他程序的占用情况以操作系统实际绑定结果为准。
 
-### HTTPS / 代理
+### 首次访问和恢复密码
 
-桌面端不自带反向代理。如需通过外网访问 Web 面板，用户需自行配置 Nginx/Caddy 等反代。
+1. 在 **AstrBot 的插件配置页** 开启 `enable_web_panel`，默认关闭。新装或未设置 `web_panel_host` 时仅监听本机 `127.0.0.1`，默认端口 `web_panel_port` 为 `1451`。重载后从本机访问 `http://127.0.0.1:1451/`。
+2. **升级会保留已经写入的地址。** 请核对旧配置，`0.0.0.0` 监听所有 IPv4 接口，`::` 监听 IPv6，插件不会主动增加另一地址族。容器中的回环地址仅限容器本身使用。请按部署环境核对监听日志、端口映射和访问限制。平台仪表盘的 `DASHBOARD_HOST`、`DASHBOARD_PORT` 与插件面板独立。
+3. 首次启用或重置密码后，在上文运行数据目录的 `web_data/initial_password.txt` 读取临时密码。日志只提示位置。临时会话无配置和数据管理权限。请先设置与当前密码不同的 8 至 128 字符新密码，不能全为空白。改密会删除临时密码文件并撤销旧会话，请用新密码重新登录。
+4. 忘记密码时，在 AstrBot 插件配置中启用 `web_panel_reset_password` 后重载。成功重置后开关会自动关闭。**重置密码不会关闭二次验证。**
 
-补充说明：
+### 可选二次验证
 
-- 如果反代与 Web 面板部署在**同一台机器**，即使未开启 `web_panel_trust_proxy`，只要后端看到的连接来源是 `127.0.0.1 / ::1`，系统也会自动读取 `X-Real-IP / X-Forwarded-For` 获取真实客户端 IP
-- 如果反代**不在本机**，则需要显式开启 `web_panel_trust_proxy` 才会信任代理头
-- `web_panel_trust_proxy` 已归类为**安全边界配置**，现在只能通过 AstrBot 传统配置界面修改，Web 面板只读显示
+在 AstrBot 插件配置页设置 `web_panel_2fa_secret`，把同一个随机生成的 32 字符 Base32 密钥（A–Z、2–7）添加到自己的 TOTP 验证器。确认密钥已妥善保存后，再开启 `web_panel_2fa_enabled`、保存并重载。默认关闭。
 
----
+- 登录时输入密码和验证器的 6 位动态码，每 30 秒更新。已用时间步不能重复登录。改密后若需再次登录，请等待新的动态码。动态码也受尝试次数限制。
+- 开启后密钥缺失或格式不正确，面板会停止启动。请在 AstrBot 插件配置中修正后重载。丢失验证器时也由管理员在这里更换密钥或关闭二次验证。
+- 插件 Web 仅显示开关状态。配置读取、表单定义与下载均移除密钥，服务端拒绝通过配置保存或重载接口更改这两项。修改二次验证设置后，原先的登录态需要重新建立。
+
+### IP、代理和会话
+
+- `web_panel_trust_proxy` 默认关闭，包括来自 `127.0.0.1` 或 `::1` 的连接也使用直接对端地址。只有显式开启时才读取合法的 `X-Real-IP` 或 `X-Forwarded-For` 首项，并参考 `X-Forwarded-Proto` 判断 HTTPS。
+- 远程访问请使用 HTTPS。若启用代理信任，应限制源站只能由可信代理连接，由代理覆盖上述转发头并保留正确的外部主机信息。直接对外提供服务时应保持代理信任关闭。
+- 登录使用 HttpOnly、SameSite=Strict 的会话 Cookie，识别为 HTTPS 时添加 Secure。默认启用登录 IP 绑定，地址变化可能需要重新登录。保护 IP 的设置不代替登录验证。
+- 监听地址、端口、密码重置、受保护 IP、IP 绑定、代理信任和二次验证等受保护项由 AstrBot 插件配置管理。普通 IP 名单可在插件 Web 中管理。它与群聊名单独立，`enabled_groups_mode` 和 `enabled_groups` 可在两个配置入口编辑。旧配置默认白名单，黑名单排除命中项，两种模式留空均允许所有群，群聊总开关优先。
 
 ## 插件安装与更新
 
-### 标准版
+1. 更新前备份插件配置文件与对应的插件运行数据目录。需要保留平台对话时另行使用 AstrBot 的备份能力。不要把包含密钥、登录态、访问日志或聊天记录的目录打入发布包。
+2. 通过 AstrBot 插件管理页安装或更新所需的 1.0 维护版。手动部署时请保持插件目录名与元数据名一致，避免解压后多套一层目录。平台按名称首次加载时会核对目录名与元数据。
+3. 迁移时保留 `data/config/`、`data/plugins/` 和 `data/plugin_data/`。让目标环境按 [requirements.txt](../requirements.txt) 安装依赖。避免直接搬用另一套 Python 的 `data/site-packages/`，其中的二进制包可能不匹配。
+4. 重载后核对群聊总开关、名单模式、面板绑定地址和登录。旧群号无需改写。配置中若使用完整消息来源，迁移到不同平台实例时应重新核对实例 ID。旧的群号历史文件可能无法确定所属账号，请保留备份，避免直接归给任意一个机器人。
 
-```
-# 方式 1：通过 AstrBot 仪表盘「插件市场」安装
-# 方式 2：手动 clone
-cd <AstrBot目录>/data/plugins/
-git clone https://github.com/Him666233/astrbot_plugin_group_chat_plus.git
-```
+### 迁移后如何恢复 Web 依赖
 
-### 桌面端
+桌面安装包使用独立的 Python。启动器会清除继承的 `PYTHONHOME`、`PYTHONPATH` 并设置 `PYTHONNOUSERSITE=1`。系统终端显示某个库已安装，不能说明桌面后端能导入它。
 
-```
-# 方式 1：通过桌面端内置的仪表盘「插件市场」安装（推荐）
-# 方式 2：手动 clone
-cd ~/.astrbot/data/plugins/
-git clone https://github.com/Him666233/astrbot_plugin_group_chat_plus.git
-```
+- **桌面版**　若日志提示缺少 `argon2-cffi`，先通过 AstrBot 重新安装或更新插件。也可在 **AstrBot 控制台 → 安装 pip 库** 中填写 `argon2-cffi>=23.1.0`，完成后重载 Chat Plus。不要把整条终端命令填入库名框。若内置运行时本身缺少平台依赖，通过客户端修复或更新后端。
+- **普通部署**　在实际运行 AstrBot 的 Python 环境中按插件依赖清单安装。单独补齐 Argon2 时可执行 `python -m pip install "argon2-cffi>=23.1.0"`，然后重载插件。
+- **兼容旧密码**　使用面板需要可用的 Argon2。旧 PBKDF2 密码仍可使用，通过全部登录验证后自动升级。启用二次验证时还需要 PyOTP。4.30.5 核心已声明 `aiohttp` 和 `pyotp`。
 
-**桌面端注意事项：**
-- 插件目录位于 `~/.astrbot/data/plugins/`，不在桌面端安装目录中
-- 安装后需通过桌面端重启后端使插件生效
-- 桌面端内置 Python 环境隔离（`PYTHONNOUSERSITE=1`），插件依赖会自动安装到 `~/.astrbot/data/site-packages/`
-
----
+插件加载成功、群聊有回复，并不能单独证明面板已启动。看见依赖错误时先修复运行环境，保留认证目录和原有密码。
 
 ## 故障排除
 
-### Q: 桌面端执行 gcp_reset 后 AstrBot 无响应
-
-**原因**：桌面端（Windows）的重启策略是 `ManagedSkipGraceful`，插件通过 HTTP API 触发的 `os.execv()` 重启可能导致 Tauri 丢失子进程跟踪。
-
-**解决**：
-1. 右键桌面端系统托盘图标
-2. 点击 **Restart Backend**（重启后端）
-3. 等待后端重新启动
-
-### Q: 桌面端找不到插件配置文件在哪里
-
-**路径**：`~/.astrbot/data/plugin_data/astrbot_plugin_group_chat_plus/`
-
-- Windows：`C:\Users\<用户名>\.astrbot\data\plugin_data\astrbot_plugin_group_chat_plus\`
-- macOS：`/Users/<用户名>/.astrbot/data/plugin_data/astrbot_plugin_group_chat_plus/`
-- Linux：`/home/<用户名>/.astrbot/data/plugin_data/astrbot_plugin_group_chat_plus/`
-
-### Q: 桌面端 Web 面板无法访问
-
-1. 确认插件配置中 `enable_web_panel` 已开启
-2. 确认 `web_panel_port`（默认 1451）未被占用
-3. 桌面端环境下，使用 `http://127.0.0.1:1451` 访问
-4. 检查日志：`~/.astrbot/logs/backend.log`
-
-### Q: 桌面端安装插件依赖失败
-
-桌面端使用内置 Python 且设置了 `PYTHONNOUSERSITE=1`，依赖安装路径为 `~/.astrbot/data/site-packages/`。
-
-如遇到依赖问题：
-1. 打开终端/命令行
-2. 使用桌面端内置 Python 手动安装：
-   ```bash
-   # Windows 示例（具体 Python 路径取决于桌面端安装位置）
-   ~/.astrbot/data/site-packages/  # 检查此目录是否存在
-   ```
-3. 或卸载后重新安装插件，让 AstrBot 自动处理依赖
-
-### Q: 标准版和桌面端的数据能否互通
-
-可以，但需要手动迁移数据目录。两种版本使用相同的数据格式：
-
-1. 将标准版 `data/plugin_data/astrbot_plugin_group_chat_plus/` 复制到桌面端 `~/.astrbot/data/plugin_data/astrbot_plugin_group_chat_plus/`
-2. 重启桌面端后端
-
-### Q: 如何判断当前运行在哪种模式下
-
-**方法 1**：查看插件日志启动信息：
-- 自动检测成功：`🖥️ [桌面端] 自动检测到桌面端环境（依据：env:ASTRBOT_DESKTOP_CLIENT=1）`
-- 手动强制桌面端：`🖥️ [桌面端] 用户强制配置为桌面端模式（desktop_mode=force_desktop）`
-- 标准版：`🖥️ [桌面端] 自动检测：未检测到桌面端环境` 或无相关日志
-
-**方法 2**：在 AstrBot 配置界面查看 `desktop_detected_env` 配置项的值
-
-**方法 3**：在 Web 面板 API 中检查 `/api/config` 响应的 `desktop_info` 字段
-
-### Q: 自动检测不准确怎么办
-
-`desktop_mode` 配置项支持手动覆盖（见 [配置项参考 → 桌面端兼容](CONFIG_REFERENCE.md#桌面端兼容)）：
-- 如果自动检测误判为桌面端 → 设为 `force_standard`
-- 如果自动检测未能识别桌面端 → 设为 `force_desktop`
-- 修改后需重启插件生效
-
----
+| 现象 | 建议检查 |
+|---|---|
+| 端口与管理页冲突 | 按[端口冲突处理](#端口冲突处理)调整插件端口，检查是否仍有待执行的密码重置 |
+| 启动日志提示密码记录无法读取 | 核对插件数据目录 `web_data/auth.json` 的权限和备份。先保留原文件，再从可信备份恢复。文件无法解析时不会自动覆盖或重置 |
+| 面板认证返回 503 | 先查 AstrBot 后端日志，核对依赖与 `web_data/auth.json` 备份。认证组件或记录异常不计为密码错误，无需连续重试 |
+| 插件重载后面板仍断开 | 先看 AstrBot 插件页是否加载成功，再检查监听日志、端口占用、地址变化和二次验证配置。仅面板启动失败时，群聊功能可能仍在运行 |
+| 登录后立即要求重新登录 | 确认已改初始密码，核对客户端 IP、代理与 Cookie。普通重载会撤销旧会话，只有近期由面板发起且二次验证状态一致的重载才可能保留登录态 |
+| 动态码持续失败 | 对齐服务器和验证器设备的时间，确认使用正确条目。等待限速窗口结束后再使用新码，不要连续重试 |
+| 找不到初始密码文件 | 核对实际 `<root>` 和插件数据目录。完成改密后文件应已删除。忘记现有密码请通过 AstrBot 重置 |
+| 找不到 Python 依赖 | 根据后端的导入错误核对运行环境和平台依赖安装日志。`PYTHONNOUSERSITE=1` 会禁用用户级包目录，优先在平台中修复依赖 |
+| 只想刷新设置 | 在插件管理页重载 Chat Plus 即可。`gcp_reset` 和 `gcp_reset_here` 会清理数据，不适合用于普通刷新 |
 
 ## 版本兼容性
 
-| 插件版本 | 标准版兼容 | 桌面端兼容 | 说明 |
-|----------|-----------|-----------|------|
-| < v1.2.2-hotfix.1 | ✅ | ⚠️ 部分兼容 | 重启指令可能导致桌面端异常，无桌面端提示 |
-| >= v1.2.2-hotfix.1 | ✅ | ✅ | 添加桌面端检测、重启警告、路径兼容 |
-| >= V1.2.3.hotfix.1 | ✅ | ✅ | 增强 Web 面板浏览器兼容性，完善重置范围，修复多项稳定性问题，AI 回复纲领行动导向重写 |
+标准版和桌面版均要求 **AstrBot 后端 4.30.5 或更高版本**，详见 [metadata.yaml](../metadata.yaml)。桌面客户端与后端版本不一致时，插件管理器按实际运行的后端版本检查兼容性。
 
-**AstrBot 版本要求**：`>= 4.11.0`（metadata.yaml 中声明）
+本轮核对基准是 AstrBot 4.30.5 和 [Desktop 4.30.5 发布说明](https://github.com/AstrBotDevs/AstrBot-desktop/releases/tag/v4.30.5) 所列的同版后端。使用本地平台加载器、桌面启动脚本、独立 Python 环境和回环 HTTP 验证了两类部署。各操作系统的桌面安装包、托盘及真实升级仍需实机确认。
 
----
-
-[← 返回 README](../README.md) | [深度指南与常见问题](ARCHITECTURE.md) | [配置项参考 →](CONFIG_REFERENCE.md) | [消息工作流程 →](MESSAGE_WORKFLOW.md) | [项目结构 →](PROJECT_STRUCTURE.md)
+[← 返回 README](../README.md) | [深度指南与常见问题](ARCHITECTURE.md) | [配置项参考](CONFIG_REFERENCE.md) | [消息工作流程](MESSAGE_WORKFLOW.md) | [项目结构](PROJECT_STRUCTURE.md)

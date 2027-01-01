@@ -23,12 +23,12 @@
 - 每次调用都会实时获取当前人格ID，支持动态人格切换
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 from typing import Optional
 from datetime import datetime
-from astrbot.api.all import *
+from ...compat_api.astrbot_api.astrbot_api_main import AstrMessageEvent, Context, logger
 
 # 详细日志开关（与 main.py 同款方式：单独用 if 控制）
 DEBUG_MODE: bool = False
