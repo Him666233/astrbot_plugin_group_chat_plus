@@ -160,6 +160,8 @@ Chat Plus 只追踪自身请求。当其他插件通过 `on_llm_request` 补充�
   "initial_probability": 0.06,
   // 回复后的读空气概率（传统模式）
   "after_reply_probability": 1.0,
+  // 按群覆盖概率。省略的字段沿用全局值，私聊始终使用全局值。修改后重启 AstrBot
+  "group_probability_overrides": "{}",
   // 概率提升持续时间(秒)
   "probability_duration": 90,
   // 包含时间戳信息
