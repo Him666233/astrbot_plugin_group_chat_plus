@@ -248,7 +248,7 @@ const App = {
             let sessionSelect = '';
             if (cmd.needSession) {
                 const opts = sessions.map(s =>
-                    `<option value="${Utils.escapeHtml(s)}">${Utils.escapeHtml(s)}</option>`
+                    `<option value="${Utils.escapeHtml(s)}">${Utils.escapeHtml(sessRes.sessions[s]?.label || s)}</option>`
                 ).join('');
                 sessionSelect = `
                     <div class="cmd-field">
@@ -268,13 +268,7 @@ const App = {
                 <p class="cmd-desc">${cmd.desc}</p>
                 ${sessionSelect}
                 <div class="cmd-actions">
-                    <div class="cmd-field">
-                        <label>重启模式</label>
-                        <select id="cmd-mode-${cmd.id}" class="select-sm">
-                            <option value="reload">仅重载插件</option>
-                            <option value="restart">重启整个 AstrBot</option>
-                        </select>
-                    </div>
+                    <span>执行后仅重载 Chat Plus</span>
                     <button class="btn btn-primary btn-sm" id="cmd-exec-${cmd.id}">执行</button>
                 </div>`;
 
@@ -283,7 +277,7 @@ const App = {
             // 绑定执行按钮
             const execBtn = document.getElementById(`cmd-exec-${cmd.id}`);
             execBtn.addEventListener('click', async () => {
-                const mode = document.getElementById(`cmd-mode-${cmd.id}`).value;
+                const mode = 'reload';
                 const sessionId = cmd.needSession
                     ? document.getElementById(`cmd-session-${cmd.id}`).value
                     : null;
@@ -294,7 +288,7 @@ const App = {
                     if (res) {
                         if (res.ok) {
                             Utils.toast(res.msg || '执行成功', 'success');
-                            if (mode === 'restart' || mode === 'reload') {
+                            if (mode === 'reload') {
                                 App._pollRestartStatus(mode);
                             }
                         } else {
@@ -759,7 +753,7 @@ const App = {
                         Utils.alert(
                             `⚠️ 无法封禁受保护 IP：${banIp}\n\n` +
                             `此 IP 在"受保护 IP"名单中，任何封禁操作对其均无效。\n` +
-                            `受保护 IP 拥有最高优先级，不受封禁、黑白名单、防爬虫等任何安全机制限制。\n\n` +
+                            `受保护 IP 跳过 IP 过滤、封禁和防爬检查，仍需密码和已开启的二次验证。\n\n` +
                             `如需调整受保护 IP 名单，请在 AstrBot 插件配置页修改。`
                         );
                         return;
@@ -845,13 +839,13 @@ const App = {
         pwSection.innerHTML = `
             <h3>修改密码</h3>
             <p style="font-size:12px;color:var(--text-muted);margin:0 0 10px;line-height:1.7;">
-                密码要求：<strong>6 ~ 128 位</strong>，支持任意可打印字符（字母、数字、符号均可）。<br>
+                密码要求：<strong>8 ~ 128 位</strong>，支持任意可打印字符（字母、数字、符号均可）。<br>
                 建议使用包含大小写字母、数字和符号的强密码，避免使用生日、连续数字等易猜内容。<br>
                 修改成功后原登录会话将会过期。
             </p>
             <div style="display:flex;flex-direction:column;gap:8px;max-width:300px;">
                 <input type="password" id="settings-old-pw" placeholder="当前密码" autocomplete="current-password" maxlength="128">
-                <input type="password" id="settings-new-pw" placeholder="新密码（6 ~ 128 位）" autocomplete="new-password" maxlength="128">
+                <input type="password" id="settings-new-pw" placeholder="新密码（8 ~ 128 位）" autocomplete="new-password" maxlength="128">
                 <input type="password" id="settings-confirm-pw" placeholder="确认新密码" autocomplete="new-password" maxlength="128">
                 <button class="btn btn-primary btn-sm" id="btn-settings-change-pw">修改密码</button>
                 <div id="settings-pw-error" class="error-msg hidden"></div>
@@ -872,8 +866,8 @@ const App = {
                     errEl.classList.remove('hidden');
                     return;
                 }
-                if (newPw.length < 6) {
-                    errEl.textContent = '新密码至少 6 位';
+                if (newPw.length < 8) {
+                    errEl.textContent = '新密码至少 8 位';
                     errEl.classList.remove('hidden');
                     return;
                 }
@@ -914,12 +908,12 @@ const App = {
 请求进入
    │
    ▼
-① 受保护 IP？──是──→ ✅ 永远放行（最高优先级）
+① 受保护 IP？──是──→ ✅ 进入登录认证（跳过 IP 限制）
    │ 否
    ▼
 ② 黑名单模式且命中？──是──→ ❌ 拒绝访问
    │ 否（disabled / blacklist未命中）
-   │ 白名单模式且命中？──是──→ ✅ 放行（跳过封禁检查）
+   │ 白名单模式且命中？──是──→ ✅ 进入登录认证（跳过封禁检查）
    │ 否（不在白名单内）──→ ❌ 拒绝访问
    ▼（disabled 或 blacklist 未命中）
 ③ 封禁列表检查（手动封禁 + 防爬虫自动封禁）──命中──→ ❌ 拒绝
@@ -934,7 +928,7 @@ const App = {
                     不再检查封禁列表，因此手动封禁或防爬虫自动封禁对白名单 IP <strong>无效</strong>。
                 </div>
                 <div style="margin-top:6px;">
-                    📌 修改后需点击「<strong>保存并重启插件</strong>」，重启完成后生效（与传统配置项行为一致）。
+                    📌 点击「<strong>保存并应用</strong>」立即更新访问策略。请先核对您当前的 IP，避免失去访问权限。
                 </div>
             </div>
             <div id="ip-config-loading" class="chart-empty" style="padding:12px;">加载中...</div>
@@ -967,7 +961,7 @@ const App = {
                         </label>
                         <div id="protected-ips-display" style="font-family:monospace;font-size:13px;padding:8px;background:var(--bg-input);border:1px solid var(--border-color);border-radius:var(--radius-sm);min-height:48px;color:var(--text-secondary);white-space:pre-wrap;"></div>
                         <div style="font-size:11px;color:var(--accent-red);margin-top:4px;">
-                            ⚠️ 受保护 IP 是底线安全配置（最高优先级，不受封禁/黑白名单/防爬虫/暴力破解等任何机制影响）。支持 IPv4 和 IPv6 地址。
+                            ⚠️ 受保护 IP 跳过 IP 限制，仍需密码和已启用的二次验证。支持 IPv4 和 IPv6 地址。
                             如需修改，请在 AstrBot 插件配置页修改 <code>web_panel_protected_ips</code>。
                         </div>
                     </div>
@@ -983,7 +977,7 @@ const App = {
                         </div>
                     </div>
                     <div style="display:flex;gap:8px;align-items:center;">
-                        <button class="btn btn-primary btn-sm" id="btn-save-ip-config">保存并重启插件</button>
+                        <button class="btn btn-primary btn-sm" id="btn-save-ip-config">保存并应用</button>
                         <span id="ip-config-status" style="font-size:12px;color:var(--text-secondary);"></span>
                     </div>
                 </div>
@@ -1001,53 +995,25 @@ const App = {
             });
         }
 
-        // 保存并重启按钮：先写入配置，再触发插件重载
+        // IP 接口保存后立即刷新后端访问策略，无需中断正在处理的群聊。
         const saveIpBtn = document.getElementById('btn-save-ip-config');
         if (saveIpBtn) {
             saveIpBtn.addEventListener('click', async () => {
-                const mode = document.getElementById('ip-mode-select').value;
-                const ipListRaw = document.getElementById('ip-list-textarea').value;
+                const listBox = document.getElementById('ip-list-textarea');
                 const statusEl = document.getElementById('ip-config-status');
-
-                const ipList = ipListRaw.split('\n').map(s => s.trim()).filter(Boolean);
-
-                saveIpBtn.disabled = true;
-                saveIpBtn.textContent = '保存中...';
-                statusEl.textContent = '';
-
-                // 先写入配置文件
-                const saveRes = await Api.putIpConfig({
-                    ip_mode: mode,
+                const ipList = listBox.value.split('\n').map(s => s.trim()).filter(Boolean);
+                if (modeSelect.value === 'whitelist' && !ipList.length &&
+                    !await Utils.confirm('空白名单仅允许受保护 IP 访问。确认现在应用？')) return;
+                modeSelect.disabled = listBox.disabled = saveIpBtn.disabled = true;
+                statusEl.textContent = '保存中…';
+                const result = await Api.putIpConfig({
+                    ip_mode: modeSelect.value,
                     ip_list: ipList,
-                });
-
-                if (!saveRes.ok) {
-                    saveIpBtn.disabled = false;
-                    saveIpBtn.textContent = '保存并重启插件';
-                    Utils.toast(saveRes.msg || '保存失败', 'error');
-                    statusEl.textContent = '保存失败';
-                    statusEl.style.color = 'var(--danger)';
-                    return;
-                }
-
-                // 配置写入成功，触发插件重载（保持登录态）
-                saveIpBtn.textContent = '重启中...';
-                saveIpBtn.disabled = true;
-                statusEl.textContent = '正在重启插件，完成后将自动刷新...';
-                statusEl.style.color = 'var(--accent)';
-                const reloadRes = await Api.reloadPlugin();
-                // 无论服务器返回什么（包括网络错误），都尝试等待服务器恢复后自动刷新。
-                // 若服务器未真正重启，轮询会立刻成功并刷新页面，结果等价。
-                if (reloadRes && !reloadRes.ok && !reloadRes.network_error) {
-                    // 服务器返回了明确的业务错误（非网络问题），说明配置有问题
-                    saveIpBtn.disabled = false;
-                    saveIpBtn.textContent = '保存并重启插件';
-                    statusEl.textContent = '重启失败';
-                    statusEl.style.color = 'var(--danger)';
-                    Utils.toast(reloadRes.msg || '重启失败，请检查配置', 'error');
-                    return;
-                }
-                this._waitForServerAndRefresh();
+                }).catch(() => null);
+                modeSelect.disabled = listBox.disabled = saveIpBtn.disabled = false;
+                statusEl.textContent = result?.msg || '未能确认保存结果，请刷新核对';
+                statusEl.style.color = result?.ok ? 'var(--accent)' : 'var(--danger)';
+                if (result?.ok) await this._loadIpConfig();
             });
         }
 
@@ -1057,8 +1023,8 @@ const App = {
         desktopSection.innerHTML = `
             <h3>🖥️ 桌面端兼容</h3>
             <p style="font-size:12px;color:var(--text-secondary);margin-bottom:12px;line-height:1.7;">
-                AstrBot 桌面端（Desktop Edition）使用 Tauri 托管后端进程，重启机制与标准版不同。<br>
-                插件支持自动检测运行环境，也可手动指定。修改后需 <strong>保存并重启插件</strong> 生效。
+                自动识别桌面客户端和由它托管的后端。可手动指定显示模式，保存后只重载 Chat Plus。<br>
+                手动选择不会改变数据目录、登录保护或端口检查。
             </p>
             <div id="desktop-loading" class="chart-empty" style="padding:12px;">加载中...</div>
             <div id="desktop-content" class="hidden" style="display:flex;flex-direction:column;gap:12px;max-width:500px;"></div>`;
@@ -1084,16 +1050,16 @@ const App = {
         infoSection.innerHTML = `
             <h3>安全配置说明</h3>
             <p style="font-size:13px;color:var(--text-secondary);line-height:1.8;">
-                <strong>IP 访问控制（黑白名单）</strong>修改后需点击「保存并重启插件」，重启完成后生效，与传统配置项行为一致。所有 IP 名单均支持 IPv4 和 IPv6 地址，仅做精确地址匹配（不支持 CIDR 网段/子网）。<br>
+                <strong>IP 访问控制（黑白名单）</strong>点击「保存并应用」后立即生效。所有 IP 名单均支持 IPv4 和 IPv6 地址，仅做精确地址匹配（不支持 CIDR 网段/子网）。<br>
                 <br>
                 - <strong>关闭模式</strong>：不做 IP 过滤，任何 IP 均可访问<br>
                 - <strong>白名单模式</strong>：仅名单中的 IP 可访问面板（白名单 IP 直接放行，不受封禁影响）<br>
                 - <strong>黑名单模式</strong>：名单中的 IP 被阻止访问（未在黑名单内的 IP 仍受封禁检查约束）<br>
-                - <strong>受保护 IP</strong>：优先级最高，永远放行，不受任何机制影响。支持 IPv4 / IPv6。<strong>只能通过 AstrBot 传统配置修改</strong>，防止面板被攻破后遭篡改<br>
+                - <strong>受保护 IP</strong>：跳过 IP 访问限制，仍需登录和已开启的二次验证。支持 IPv4 / IPv6。<strong>只能通过 AstrBot 传统配置修改</strong>，防止面板被攻破后遭篡改<br>
                 <br>
-                <strong>总开关 / 端口 / 监听地址 / 密码重置 / 信任代理 / IP 绑定 / 心跳频率</strong>：这些配置出于安全考虑只能通过 AstrBot 插件配置页修改，上方「安全敏感配置」区展示了其当前值供参考。监听地址设为 <code>0.0.0.0</code> 或 <code>::</code> 时自动启用双栈（同时监听 IPv4 + IPv6）。<br>
+                <strong>总开关 / 端口 / 监听地址 / 密码重置 / 二次验证 / 信任代理 / IP 绑定 / 心跳频率</strong>：这些配置出于安全考虑只能通过 AstrBot 插件配置页修改，上方「安全敏感配置」区展示了其当前值供参考。新装默认只监听本机 <code>127.0.0.1</code>。<code>0.0.0.0</code> 监听所有 IPv4 接口，<code>::</code> 监听 IPv6。<br>
                 <br>
-                <strong>日志清理 / 防爬虫 / 已登录请求限速</strong>：在「Web 面板运行配置」区可直接修改，修改后需保存并重启插件。
+                <strong>日志清理 / 防爬虫 / 已登录请求限速</strong> 可在「Web 面板运行配置」区修改。日志清理设置需保存并重载，防爬虫与限速设置保存后立即生效。只有开启防爬虫后，普通客户端的已登录请求才按会话和 IP 单独计数（次/分钟）。受保护 IP 与命中 IP 白名单的地址免计。自动刷新计入，专用认证心跳免计。登录失败锁定与动态码限制独立生效。
             </p>`;
         container.appendChild(infoSection);
     },
@@ -1122,6 +1088,7 @@ const App = {
             'web_panel_port',
             'web_panel_host',
             'web_panel_reset_password',
+            'web_panel_2fa_enabled',
             'web_panel_trust_proxy',
             'web_panel_ip_bind_check',
             'web_panel_heartbeat_visible_interval_seconds',
@@ -1146,12 +1113,14 @@ const App = {
                 ? (val ? '已开启' : '已关闭')
                 : (val === '' ? '（空）' : String(val));
             const desc = (s.description || key).replace(/^[^\s]+\s/, '');
+            const safeDisplayVal = Utils.escapeHtml(displayVal);
+            const safeDesc = Utils.escapeHtml(desc);
             const readonlyNote = (key.startsWith('web_panel_heartbeat_') || key === 'web_panel_ip_bind_check' || key === 'web_panel_trust_proxy')
                 ? '⚠️ 此项属于 Web 安全敏感配置，请在 AstrBot 平台插件配置页修改'
                 : '⚠️ 此项为安全敏感配置，请在 AstrBot 平台插件配置页修改';
             row.innerHTML = `
-                <div class="config-field-label">🔒 ${desc}</div>
-                <div class="config-field-readonly-value">当前值：${displayVal}</div>
+                <div class="config-field-label">🔒 ${safeDesc}</div>
+                <div class="config-field-readonly-value">当前值：${safeDisplayVal}</div>
                 <div class="config-field-readonly-note">${readonlyNote}</div>`;
             content.appendChild(row);
         });
@@ -1166,7 +1135,7 @@ const App = {
         if (!loading || !content) return;
 
         const res = await Api.getConfig();
-        if (!res.ok) {
+        if (!res?.ok) {
             loading.textContent = '加载失败';
             return;
         }
@@ -1178,29 +1147,23 @@ const App = {
         const cfg = res.config || {};
         const schema = res.schema || {};
         const desktopInfo = res.desktop_info || {};
+        const mode = desktopInfo.mode_setting || 'auto';
+        const detected = desktopInfo.detected_env || cfg.desktop_detected_env || 'none';
+        const detectedLabel = {
+            'env:ASTRBOT_DESKTOP_CLIENT=1': '打包客户端（ASTRBOT_DESKTOP_CLIENT=1）',
+            'env:ASTRBOT_DESKTOP_MANAGED=1': '桌面托管后端（ASTRBOT_DESKTOP_MANAGED=1）',
+            'none': '未检测到桌面启动标记'
+        }[detected] || '等待重新检测';
 
         // 当前检测状态指示
         const statusRow = document.createElement('div');
         statusRow.style.cssText = 'padding:10px 14px;border-radius:8px;font-size:13px;line-height:1.6;';
-        if (desktopInfo.is_desktop) {
-            statusRow.style.background = 'rgba(59,130,246,0.08)';
-            statusRow.style.border = '1px solid rgba(59,130,246,0.25)';
-            statusRow.innerHTML = `
-                <strong>🖥️ 当前环境：桌面端</strong><br>
-                <span style="font-size:12px;color:var(--text-secondary);">
-                    检测模式：${desktopInfo.mode_setting || 'auto'}<br>
-                    检测依据：${desktopInfo.detected_env || '—'}
-                </span>`;
-        } else {
-            statusRow.style.background = 'rgba(34,197,94,0.08)';
-            statusRow.style.border = '1px solid rgba(34,197,94,0.25)';
-            statusRow.innerHTML = `
-                <strong>📦 当前环境：标准版</strong><br>
-                <span style="font-size:12px;color:var(--text-secondary);">
-                    检测模式：${desktopInfo.mode_setting || 'auto'}<br>
-                    检测结果：未检测到桌面端特征
-                </span>`;
-        }
+        const desktop = desktopInfo.is_desktop === true;
+        const color = desktop ? '59,130,246' : '34,197,94';
+        statusRow.style.background = 'rgba(' + color + ',0.08)';
+        statusRow.style.border = '1px solid rgba(' + color + ',0.25)';
+        statusRow.textContent = (desktop ? '🖥️ 桌面端' : '📦 标准版')
+            + (mode === 'auto' ? ' · 自动识别' : ' · 手动指定') + '（' + mode + '）';
         content.appendChild(statusRow);
 
         // desktop_mode 可编辑选择
@@ -1222,7 +1185,7 @@ const App = {
 
             const hint = document.createElement('div');
             hint.className = 'config-field-hint';
-            hint.textContent = '控制插件如何识别运行环境。auto=多重策略自动检测，force_desktop=强制桌面端，force_standard=强制标准版';
+            hint.textContent = modeSchema.hint || '自动读取 AstrBot 的启动标记，也可手动选择显示模式。';
             modeRow.appendChild(hint);
 
             const select = document.createElement('select');
@@ -1242,11 +1205,11 @@ const App = {
             const detectedRow = document.createElement('div');
             detectedRow.className = 'config-field config-field-readonly';
             detectedRow.style.maxWidth = '500px';
-            const detectedVal = cfg['desktop_detected_env'] || '（未检测）';
+            const safeDetectedVal = Utils.escapeHtml(detectedLabel);
             detectedRow.innerHTML = `
                 <div class="config-field-label">🔒 自动检测结果</div>
-                <div class="config-field-readonly-value">当前值：${detectedVal}</div>
-                <div class="config-field-readonly-note">此项由插件自动检测并写入，无需手动修改</div>`;
+                <div class="config-field-readonly-value">当前值：${safeDetectedVal}</div>
+                <div class="config-field-readonly-note">此项显示实际启动标记，不受手动模式影响</div>`;
             content.appendChild(detectedRow);
 
             // 保存按钮
@@ -1265,23 +1228,16 @@ const App = {
                 const newMode = select.value;
                 saveBtn.disabled = true;
                 statusEl.textContent = '保存中...';
-                const saveRes = await Api.putConfig({ desktop_mode: newMode });
-                if (!saveRes.ok) {
-                    Utils.toast('保存失败：' + (saveRes.msg || '未知错误'), 'error');
-                    statusEl.textContent = '保存失败';
-                    saveBtn.disabled = false;
-                    return;
-                }
-                statusEl.textContent = '正在重启，完成后将自动刷新...';
-                statusEl.style.color = 'var(--accent)';
-                const reloadRes = await Api.reloadPlugin();
-                if (reloadRes && !reloadRes.ok && !reloadRes.network_error) {
-                    saveBtn.disabled = false;
-                    statusEl.textContent = '重启失败';
+                select.disabled = true;
+                const res = await Api.reloadPlugin({ desktop_mode: newMode }).catch(() => null);
+                if (!res?.ok) {
+                    statusEl.textContent = res?.msg || '未能确认保存结果，请刷新核对';
                     statusEl.style.color = 'var(--danger)';
-                    Utils.toast(reloadRes.msg || '重启失败，请检查配置', 'error');
+                    saveBtn.disabled = select.disabled = false;
                     return;
                 }
+                statusEl.textContent = '正在重载插件，完成后将自动刷新…';
+                statusEl.style.color = 'var(--accent)';
                 this._waitForServerAndRefresh();
             });
         }
@@ -1427,16 +1383,18 @@ const App = {
             statusEl.textContent = '正在重启，完成后将自动刷新...';
             statusEl.style.color = 'var(--accent)';
 
-            const res = await Api.reloadPlugin(pending);
-            if (res && !res.ok && !res.network_error) {
+            const controls = [...content.querySelectorAll('input,select,textarea')].filter(el => !el.disabled);
+            controls.forEach(el => { el.disabled = true; });
+            const res = await Api.reloadPlugin({ ...pending }).catch(() => null);
+            if (!res || !res.ok) {
+                controls.forEach(el => { el.disabled = false; });
                 saveBtn.disabled = false;
                 saveBtn.textContent = '保存并重启插件';
                 statusEl.textContent = '重启失败';
                 statusEl.style.color = 'var(--danger)';
-                Utils.toast(res.msg || '重启失败', 'error');
+                Utils.toast(res?.msg || '未能确认保存结果，修改已保留', 'error');
                 return;
             }
-            // 无论成功或网络错误，等待服务器恢复后自动刷新
             Object.assign(cfg, pending);
             Object.keys(pending).forEach(k => delete pending[k]);
             this._waitForServerAndRefresh();
@@ -1784,7 +1742,7 @@ const App = {
 
     /** 等待服务器重启完成后刷新当前页面（回到当前所在视图）。
      *  每 intervalMs 毫秒探测一次服务器是否恢复，恢复后自动 reload。
-     *  探测使用 /api/auth/status（公开路由，不触发防爬虫速率限制）。
+     *  探测使用 /api/auth/status；自动刷新标记仅用于前端区分请求来源，不作为后端限速豁免。
      *  最长等待 maxWaitMs 毫秒，超时后提示手动刷新。 */
     async _waitForServerAndRefresh(maxWaitMs = 35000, intervalMs = 3000) {
         const startedAt = Date.now();
@@ -1800,7 +1758,16 @@ const App = {
                 return;
             }
             try {
-                const resp = await fetch('/api/auth/status', { method: 'GET', cache: 'no-store' });
+                const resp = await fetch('/api/auth/status', {
+                    method: 'GET',
+                    cache: 'no-store',
+                    credentials: 'same-origin',
+                    headers: {
+                        'Accept': 'application/json',
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'X-GCP-Auto-Refresh': '1'
+                    },
+                });
                 if (resp.ok) {
                     // 服务器已恢复，保留 restore_view 标记供初始化时使用，然后刷新
                     Utils.toast('插件已重启，正在刷新页面...', 'success', 2000);
@@ -1818,7 +1785,7 @@ const App = {
     /** 轮询重启/重载状态，在右上角弹出结果提示。 */
     async _pollRestartStatus(operation, maxWaitMs = 30000, intervalMs = 2500) {
         const startedAt = Date.now();
-        const label = operation === 'restart' ? 'AstrBot 重启' : '插件重载';
+        const label = '插件重载';
 
         return new Promise((resolve) => {
             const poll = async () => {
@@ -1828,7 +1795,7 @@ const App = {
                     return;
                 }
                 try {
-                    const res = await Api.restartStatus();
+                    const res = await Api.restartStatus({ autoRefresh: true });
                     if (res && res.ok && res.status) {
                         if (res.status === 'success') {
                             Utils.toast(`${label}成功`, 'success', 4000);
@@ -1861,7 +1828,7 @@ const App = {
                 <span class="config-file-badge__label">配置文件</span>
                 <span class="config-file-badge__value"></span>
             </div>
-            <button class="config-file-badge__download" title="点击下载配置文件" aria-label="下载配置文件">
+            <button class="config-file-badge__download" title="下载配置文件（已移除二次验证密钥）" aria-label="下载配置文件">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
                     <polyline points="7 10 12 15 17 10"/>
@@ -1920,6 +1887,10 @@ const App = {
             resp = await fetch('/api/config/download?_=' + Date.now(), {
                 method: 'GET',
                 credentials: 'same-origin',
+                headers: {
+                    'Accept': 'application/json',
+                    'X-Requested-With': 'XMLHttpRequest'
+                },
             });
         } catch (e) {
             resetBtn();
@@ -2068,10 +2039,12 @@ const App = {
             const val = key in cfg ? cfg[key] : (s.default !== undefined ? s.default : '—');
             const displayVal = val === '' ? '（空）' : String(val);
             const desc = (s.description || key).replace(/^[^\s]+\s/, '');
+            const safeDisplayVal = Utils.escapeHtml(displayVal);
+            const safeDesc = Utils.escapeHtml(desc);
             rows.push(`
                 <div class="config-field config-field-readonly" style="max-width:500px;">
-                    <div class="config-field-label">🔒 ${desc}</div>
-                    <div class="config-field-readonly-value">当前值：${displayVal}</div>
+                    <div class="config-field-label">🔒 ${safeDesc}</div>
+                    <div class="config-field-readonly-value">当前值：${safeDisplayVal}</div>
                     <div class="config-field-readonly-note">⚠️ 心跳探测频率属于安全敏感配置，请在 AstrBot 平台插件配置页修改</div>
                 </div>`);
         });
@@ -2082,43 +2055,49 @@ const App = {
         const loading = document.getElementById('heartbeat-status-loading');
         const content = document.getElementById('heartbeat-status-content');
         if (!loading || !content) return;
+        if (this._heartbeatStatusLoading) return;
+        this._heartbeatStatusLoading = true;
 
-        const isFirstLoad = content.classList.contains('hidden');
+        try {
+            const isFirstLoad = content.classList.contains('hidden');
 
-        const verify = await Api.verify(isAutoRefresh ? { autoRefresh: true } : undefined);
-        if (!verify.ok) {
-            if (isFirstLoad) loading.textContent = '加载失败';
-            return;
+            const verify = await Api.verify(isAutoRefresh ? { autoRefresh: true } : undefined);
+            if (!verify.ok) {
+                if (isFirstLoad) loading.textContent = '加载失败';
+                return;
+            }
+
+            const cfgRes = await Api.getConfig(isAutoRefresh ? { autoRefresh: true } : undefined);
+            const cfg = cfgRes && cfgRes.ok ? (cfgRes.config || {}) : {};
+            const heartbeatCfg = this._buildHeartbeatConfig(cfg);
+
+            // verify 本身就是一次会话有效性确认，成功后同步更新心跳成功时间
+            if (verify.ok && this._authMonitor) {
+                this._authMonitor.lastHeartbeatSuccessAt = Date.now();
+                this._authMonitor.lastHeartbeatStatus = 'ok';
+            }
+
+            if (isFirstLoad) loading.classList.add('hidden');
+
+            // 首次渲染：构建完整 DOM
+            if (isFirstLoad) {
+                content.classList.remove('hidden');
+                content.style.display = 'flex';
+                this._buildHeartbeatDOM(content, verify, heartbeatCfg);
+                // 启动自动刷新
+                this._startHeartbeatAutoRefresh(heartbeatCfg);
+                // 绑定控件事件
+                this._bindHeartbeatControls(heartbeatCfg);
+            } else {
+                // 增量更新：仅修改变化的 DOM 值
+                this._updateHeartbeatDOM(content, verify, heartbeatCfg);
+            }
+
+            // 保存上一次数据用于下次对比
+            this._heartbeatPrevData = { verify, heartbeatCfg };
+        } finally {
+            this._heartbeatStatusLoading = false;
         }
-
-        const cfgRes = await Api.getConfig();
-        const cfg = cfgRes && cfgRes.ok ? (cfgRes.config || {}) : {};
-        const heartbeatCfg = this._buildHeartbeatConfig(cfg);
-
-        // verify 本身就是一次会话有效性确认，成功后同步更新心跳成功时间
-        if (verify.ok && this._authMonitor) {
-            this._authMonitor.lastHeartbeatSuccessAt = Date.now();
-            this._authMonitor.lastHeartbeatStatus = 'ok';
-        }
-
-        if (isFirstLoad) loading.classList.add('hidden');
-
-        // 首次渲染：构建完整 DOM
-        if (isFirstLoad) {
-            content.classList.remove('hidden');
-            content.style.display = 'flex';
-            this._buildHeartbeatDOM(content, verify, heartbeatCfg);
-            // 启动自动刷新
-            this._startHeartbeatAutoRefresh(heartbeatCfg);
-            // 绑定控件事件
-            this._bindHeartbeatControls(heartbeatCfg);
-        } else {
-            // 增量更新：仅修改变化的 DOM 值
-            this._updateHeartbeatDOM(content, verify, heartbeatCfg);
-        }
-
-        // 保存上一次数据用于下次对比
-        this._heartbeatPrevData = { verify, heartbeatCfg };
     },
 
     /** 构建心跳状态 DOM（首次渲染） */
@@ -2132,15 +2111,15 @@ const App = {
         };
 
         const rows = [
-            ['当前会话 ID', verify.session_id || '—', 'hb-sid'],
-            ['当前设备 ID', verify.device_id || '—', 'hb-did'],
+            ['当前会话 ID', Utils.escapeHtml(verify.session_id || '—'), 'hb-sid'],
+            ['当前设备 ID', Utils.escapeHtml(verify.device_id || '—'), 'hb-did'],
             ['前台心跳间隔', `${Math.round(heartbeatCfg.visibleIntervalMs / 1000)} 秒`, 'hb-vis-int'],
             ['后台心跳间隔', `${Math.round(heartbeatCfg.hiddenIntervalMs / 1000)} 秒`, 'hb-hid-int'],
             ['失败重试基准', `${Math.round(heartbeatCfg.retryBaseIntervalMs / 1000)} 秒`, 'hb-retry-base'],
             ['失败重试上限', `${Math.round(heartbeatCfg.retryMaxIntervalMs / 1000)} 秒`, 'hb-retry-max'],
             ['当前标签页角色', this._authMonitor?.leader ? '<span class="heartbeat-status-badge heartbeat-status-badge--ok">Leader（负责发心跳）</span>' : '<span class="heartbeat-status-badge heartbeat-status-badge--idle">Follower（仅监听广播）</span>', 'hb-role'],
             ['当前心跳状态', statusBadgeMap[this._authMonitor?.lastHeartbeatStatus || 'idle'] || statusBadgeMap.idle, 'hb-status'],
-            ['最近一次心跳成功', this._authMonitor?.lastHeartbeatSuccessAt ? new Date(this._authMonitor.lastHeartbeatSuccessAt).toLocaleString() : '尚未成功', 'hb-last-ok'],
+            ['最近一次心跳成功', Utils.escapeHtml(this._authMonitor?.lastHeartbeatSuccessAt ? new Date(this._authMonitor.lastHeartbeatSuccessAt).toLocaleString() : '尚未成功'), 'hb-last-ok'],
             ['缓冲重试期', (this._authMonitor?.consecutiveNetworkFailures || 0) > 0 ? `<span class="heartbeat-status-badge heartbeat-status-badge--retrying">是（连续失败 ${this._authMonitor.consecutiveNetworkFailures} 次）</span>` : '<span class="heartbeat-status-badge heartbeat-status-badge--ok">否</span>', 'hb-retry'],
             ['会话剩余时间', verify.ttl_seconds != null ? `${verify.ttl_seconds} 秒` : '—', 'hb-ttl'],
         ];
@@ -2168,15 +2147,15 @@ const App = {
         const retryLabel = (this._authMonitor?.consecutiveNetworkFailures || 0) > 0 ? `<span class="heartbeat-status-badge heartbeat-status-badge--retrying">是（连续失败 ${this._authMonitor.consecutiveNetworkFailures} 次）</span>` : '<span class="heartbeat-status-badge heartbeat-status-badge--ok">否</span>';
 
         const updates = [
-            ['hb-sid', verify.session_id || '—'],
-            ['hb-did', verify.device_id || '—'],
+            ['hb-sid', Utils.escapeHtml(verify.session_id || '—')],
+            ['hb-did', Utils.escapeHtml(verify.device_id || '—')],
             ['hb-vis-int', `${Math.round(heartbeatCfg.visibleIntervalMs / 1000)} 秒`],
             ['hb-hid-int', `${Math.round(heartbeatCfg.hiddenIntervalMs / 1000)} 秒`],
             ['hb-retry-base', `${Math.round(heartbeatCfg.retryBaseIntervalMs / 1000)} 秒`],
             ['hb-retry-max', `${Math.round(heartbeatCfg.retryMaxIntervalMs / 1000)} 秒`],
             ['hb-role', leaderLabel],
             ['hb-status', statusLabel],
-            ['hb-last-ok', lastOk],
+            ['hb-last-ok', Utils.escapeHtml(lastOk)],
             ['hb-retry', retryLabel],
             ['hb-ttl', verify.ttl_seconds != null ? `${verify.ttl_seconds} 秒` : '—'],
         ];
@@ -2207,6 +2186,7 @@ const App = {
             // 每次循环确保标签显示最新间隔（防止 DOM 重建后丢失）
             const span = document.querySelector('#heartbeat-auto-refresh + span');
             if (span) span.textContent = `自动刷新（${intervalSec}秒）`;
+            if (document.visibilityState !== 'visible') return;
             if (this._currentView === 'settings' && this._heartbeatAutoRefresh) {
                 this._loadHeartbeatStatus(true);
             }

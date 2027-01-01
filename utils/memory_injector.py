@@ -23,12 +23,13 @@
 - 每次调用都会实时获取当前人格ID，支持动态人格切换
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 from typing import Optional
 from datetime import datetime
-from astrbot.api.all import *
+from ..compat_api.astrbot_api.astrbot_api_main import AstrMessageEvent, Context, logger
+from .persona_selection import session_persona
 
 # 详细日志开关（与 main.py 同款方式：单独用 if 控制）
 DEBUG_MODE: bool = False
@@ -193,26 +194,9 @@ class MemoryInjector:
             if not hasattr(persona_mgr, "resolve_selected_persona"):
                 return None
 
-            conv_mgr = getattr(context, "conversation_manager", None)
-            conversation_persona_id = None
-            if conv_mgr:
-                try:
-                    curr_cid = await conv_mgr.get_curr_conversation_id(session_id)
-                    if curr_cid:
-                        conv = await conv_mgr.get_conversation(session_id, curr_cid)
-                        if conv:
-                            conversation_persona_id = getattr(conv, "persona_id", None)
-                except Exception as e:
-                    if DEBUG_MODE:
-                        logger.info(
-                            f"[LivingMemory] 通过 conversation_manager 获取 persona_id 失败: {e}"
-                        )
-
             try:
-                persona_id, persona, _, _ = await persona_mgr.resolve_selected_persona(
-                    umo=session_id,
-                    conversation_persona_id=conversation_persona_id,
-                    platform_name=platform_name,
+                persona_id, persona = await session_persona(
+                    context, session_id, platform_name
                 )
                 if persona_id:
                     return str(persona_id)

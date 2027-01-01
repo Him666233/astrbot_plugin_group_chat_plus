@@ -8,21 +8,33 @@
 3. 省钱缓存命中不计入 AI 调用限制计数，只有实际 AI 调用才计数
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 import asyncio
 from typing import List, Optional, Tuple, Any
-from astrbot.api.all import *
+from ...compat_api.astrbot_api.astrbot_api_main import (
+    AstrMessageEvent, BaseMessageComponent, Context, Image, Plain, logger,
+)
 from astrbot.api.message_components import Face, At, Reply
+
+# 尝试导入非文本媒体组件（不同 AstrBot 版本路径可能不同）
+try:
+    from astrbot.core.message.components import Video, Record, File
+except ImportError:
+    try:
+        from astrbot.api.message_components import Video, Record, File
+    except ImportError:
+        Video = None
+        Record = None
+        File = None
+
 from .private_chat_image_description_cache import ImageDescriptionCache
 from ...utils.ai_error_formatter import format_ai_error
+from ...utils.media_chain import media_view
+from ...utils.onebot_media import recover_replies
 from ...utils.image_handler import ImageHandler as _GroupImageHandler
-from ...utils.reply_chain_utils import (
-    analyze_chain,
-    format_reply_component,
-    render_chain_text,
-)
+from .private_chat_message_cleaner import MessageCleaner
 
 # 详细日志开关
 DEBUG_MODE: bool = False
@@ -85,7 +97,9 @@ class ImageHandler:
             ):
                 return True, event.get_message_outline(), [], False
 
-            message_chain = event.message_obj.message
+            # 私信关闭图转文时仍是多模态直传，不沿用群聊的范围开关。
+            chain = await recover_replies(event, event.message_obj.message, timeout)
+            message_chain = media_view(chain, self_id)
 
             # 检查消息中是否有图片
             has_image, has_text, image_components = ImageHandler._analyze_message(
@@ -150,7 +164,7 @@ class ImageHandler:
                 timeout,
                 image_description_cache,
                 max_images_per_message,
-                getattr(event, "session_id", ""),
+                getattr(event, "unified_msg_origin", "") or "",
                 self_id=self_id,
             )
 
@@ -197,9 +211,6 @@ class ImageHandler:
         """
         分析消息链，检查图片和文字
 
-        会一并下钻 `Reply.chain`：私信里「引用一张图片」时，被引用的图片挂在
-        Reply 组件内部，只扫顶层组件会漏掉它。
-
         Args:
             message_chain: 消息链
             max_images: 单条消息最大处理图片数
@@ -207,10 +218,19 @@ class ImageHandler:
         Returns:
             (是否有图片, 是否有文字, 图片组件列表)
         """
-        # 私信链路保持原有语义：只有 Reply 视为文字，视频/语音/文件不计入 has_text
-        has_image, has_text, image_components = analyze_chain(
-            message_chain, media_as_text=False
-        )
+        has_image = False
+        has_text = False
+        image_components = []
+
+        for component in message_chain:
+            if isinstance(component, Image):
+                has_image = True
+                image_components.append(component)
+            elif isinstance(component, Plain):
+                if ImageHandler._coerce_plain_text(component.text).strip():
+                    has_text = True
+            elif isinstance(component, Reply):
+                has_text = True
 
         # 限制单条消息处理的图片数量
         if len(image_components) > max_images:
@@ -240,13 +260,45 @@ class ImageHandler:
         elif isinstance(component, At):
             return f"[At:{component.qq}]"
         elif isinstance(component, Reply):
-            try:
-                # 🆕 统一走公共实现：与群聊一致地输出 `[引用 >>> ...]`，
-                # 且 message_str 为空（被引用消息是纯图片）时会下钻 Reply.chain 还原正文，
-                # 图片渲染为 [图片] 占位标记。
-                return format_reply_component(component, self_id=self_id) or "[引用消息]"
-            except Exception:
-                return "[引用消息]"
+            # 🔧 委托 MessageCleaner._format_reply_component 统一处理（含 chain 回退逻辑）
+            return MessageCleaner._format_reply_component(
+                component, self_id=self_id
+            )
+        elif Video is not None and isinstance(component, Video):
+            # 视频组件，尝试保留路径/URL等原始信息
+            vid_ref = (
+                getattr(component, "file", None)
+                or getattr(component, "path", None)
+                or getattr(component, "url", None)
+            )
+            if vid_ref and str(vid_ref).strip():
+                return f"[视频: {str(vid_ref).strip()}]"
+            return "[视频]"
+        elif Record is not None and isinstance(component, Record):
+            # 语音/音频组件，尝试保留路径/URL等原始信息
+            rec_ref = (
+                getattr(component, "url", None)
+                or getattr(component, "file", None)
+                or getattr(component, "path", None)
+            )
+            if rec_ref and str(rec_ref).strip():
+                return f"[语音: {str(rec_ref).strip()}]"
+            return "[语音]"
+        elif File is not None and isinstance(component, File):
+            # 文件组件，保留文件名+路径信息
+            file_name = getattr(component, "name", "") or ""
+            file_ref = (
+                getattr(component, "file_", None)
+                or getattr(component, "url", None)
+                or getattr(component, "file", None)
+            )
+            if file_name and file_ref and str(file_ref).strip():
+                return f"[文件: {file_name}, {str(file_ref).strip()}]"
+            elif file_name:
+                return f"[文件: {file_name}]"
+            elif file_ref and str(file_ref).strip():
+                return f"[文件: {str(file_ref).strip()}]"
+            return "[文件]"
         else:
             return ""
 
@@ -303,11 +355,11 @@ class ImageHandler:
                 if image_path:
                     image_urls.append(image_path)
                     if DEBUG_MODE:
-                        logger.info(f"[私信图片处理] 提取到图片 {idx}: {image_path}")
+                        logger.info(f"[私信图片处理] 已提取图片 {idx}")
                 else:
                     logger.warning(f"[私信图片处理] 无法提取图片 {idx} 的路径")
             except Exception as e:
-                logger.error(f"[私信图片处理] 提取图片 {idx} 的URL时发生错误: {e}")
+                logger.warning(f"[私信图片处理] 图片 {idx} 提取失败 ({type(e).__name__})")
                 continue
 
         return image_urls
@@ -350,15 +402,14 @@ class ImageHandler:
             转换后的文本，失败返回None
         """
         try:
-            # 获取指定的提供商
-            provider = context.get_provider_by_id(provider_id)
-            if not provider:
-                logger.error(f"[私信图片处理] 无法找到提供商: {provider_id}")
-                return None
+            # 建立 message_chain 中 Image 组件位置到 image_components 索引的映射
+            image_chain_to_idx = {}
+            img_count = 0
+            for chain_idx, component in enumerate(message_chain):
+                if isinstance(component, Image):
+                    image_chain_to_idx[chain_idx] = img_count
+                    img_count += 1
 
-            # 🆕 图片序号按「展开后的消息链顺序」编号（与 analyze_chain /
-            # _extract_image_urls 一致）：渲染交给 render_chain_text 统一递归处理，
-            # 避免引用消息里的图片与顶层图片串号。
             # 串行处理每张图片
             image_descriptions = {}
             ai_call_count = 0  # AI 实际调用计数器（缓存命中不计数）
@@ -373,49 +424,44 @@ class ImageHandler:
 
                     if DEBUG_MODE:
                         logger.info(
-                            f"[私信图片处理] 处理图片 {idx}/{len(image_components)}: "
-                            f"{image_path}"
+                            f"[私信图片处理] 处理图片 {idx}/{len(image_components)}"
                         )
 
-                    # === 省钱逻辑：先检查缓存 ===
-                    if image_description_cache and image_description_cache.enabled:
-                        cached_desc = image_description_cache.lookup(image_path)
-                        if cached_desc:
-                            image_descriptions[idx] = cached_desc
-                            logger.info(
-                                f"[私信图片缓存] 图片 {idx} 命中缓存，跳过AI调用 (省钱!)"
+                    async def describe():
+                        nonlocal ai_call_count
+                        # 缓存命中时不消耗调用次数，达到上限仍可复用已有描述。
+                        if ai_call_count >= max_ai_calls:
+                            logger.warning(
+                                f"[私信图片处理] AI调用次数已达上限 {max_ai_calls}，"
+                                f"图片 {idx} 使用占位符"
                             )
-                            continue  # 缓存命中：不计入 AI 调用计数
-
-                    # === AI 调用限制检查 ===
-                    if ai_call_count >= max_ai_calls:
-                        logger.warning(
-                            f"[私信图片处理] AI调用次数已达上限 {max_ai_calls}，"
-                            f"图片 {idx} 使用占位符"
-                        )
-                        # 不写入 image_descriptions，后面构建消息时会用 [图片] 占位
-                        continue
-
-                    # === 调用AI进行图片转文字 ===
-                    async def call_vision_ai():
-                        response = await provider.text_chat(
-                            prompt=prompt,
-                            contexts=[],
-                            image_urls=[image_path],
-                            func_tool=None,
-                            system_prompt="",
-                            session_id=session_id,
+                            return None
+                        provider = context.get_provider_by_id(provider_id)
+                        if not provider:
+                            logger.error(f"[私信图片处理] 无法找到提供商: {provider_id}")
+                            return None
+                        ai_call_count += 1
+                        response = await asyncio.wait_for(
+                            provider.text_chat(
+                                prompt=prompt,
+                                contexts=[],
+                                image_urls=[image_path],
+                                func_tool=None,
+                                system_prompt="",
+                                session_id=session_id,
+                            ),
+                            timeout=timeout,
                         )
                         return response.completion_text
 
-                    description = await asyncio.wait_for(
-                        call_vision_ai(), timeout=timeout
-                    )
-
+                    if image_description_cache and image_description_cache.enabled:
+                        description = await image_description_cache.get_or_describe(
+                            image_path, describe
+                        )
+                    else:
+                        description = await describe()
                     if description:
                         image_descriptions[idx] = description
-                        ai_call_count += 1  # 只有实际 AI 调用才计数
-
                         if DEBUG_MODE:
                             logger.info(
                                 f"[私信图片处理] 图片 {idx} 转换成功 "
@@ -423,16 +469,10 @@ class ImageHandler:
                                 f"{description[:50]}..."
                             )
 
-                        # 保存到缓存
-                        if image_description_cache and image_description_cache.enabled:
-                            if not image_description_cache.lookup(image_path):
-                                image_description_cache.save(image_path, description)
-
                 except asyncio.TimeoutError:
                     logger.warning(
                         f"[私信图片处理] 图片 {idx} 转文字超时（超过 {timeout} 秒）"
                     )
-                    ai_call_count += 1  # 超时也计入 AI 调用计数（消耗了时间）
                     continue
                 except Exception as e:
                     logger.error(f"{format_ai_error(e, f'私信图片转文字-{idx}')}")
@@ -443,13 +483,30 @@ class ImageHandler:
                 logger.warning("[私信图片处理] 没有成功转换任何图片")
                 return None
 
-            # 构建新的消息文本：按展开顺序递归渲染，图片替换为描述或占位符
-            # （引用消息里的图片同样能对应到自己的描述）
-            result_text = render_chain_text(
-                message_chain,
-                self_id=self_id,
-                image_descriptions=image_descriptions,
-            )
+            # 构建新的消息文本，将图片替换为描述或占位符
+            result_parts = []
+            for chain_idx, component in enumerate(message_chain):
+                if isinstance(component, Plain):
+                    result_parts.append(ImageHandler._coerce_plain_text(component.text))
+                elif isinstance(component, Image):
+                    if chain_idx in image_chain_to_idx:
+                        img_idx = image_chain_to_idx[chain_idx]
+                        if img_idx in image_descriptions:
+                            result_parts.append(
+                                f"[图片内容: {image_descriptions[img_idx]}]"
+                            )
+                        else:
+                            result_parts.append("[图片]")
+                    else:
+                        result_parts.append("[图片]")
+                else:
+                    formatted = ImageHandler._format_special_component(
+                        component, self_id=self_id
+                    )
+                    if formatted:
+                        result_parts.append(formatted)
+
+            result_text = "".join(result_parts)
             if DEBUG_MODE:
                 logger.info(f"[私信图片处理] 图片转文字完成: {result_text[:100]}...")
             return result_text

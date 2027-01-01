@@ -47,14 +47,12 @@ def _load(monkeypatch, full_name, path):
 @pytest.fixture
 def pm(monkeypatch):
     logger = _Logger()
-    for name, module in (
-        ("astrbot", _module("astrbot")),
-        ("astrbot.api", _module("astrbot.api", logger=logger)),
-        ("astrbot.api.all", _module("astrbot.api.all", logger=logger)),
-    ):
-        monkeypatch.setitem(sys.modules, name, module)
+    root = "gcp_probability_test"
+    monkeypatch.setitem(sys.modules, root, _module(root, __path__=[str(REPO_ROOT)]))
+    api = f"{root}.compat_api.astrbot_api.astrbot_api_main"
+    monkeypatch.setitem(sys.modules, api, _module(api, logger=logger))
 
-    package = types.ModuleType("gcp_probability_test")
+    package = types.ModuleType(f"{root}.utils")
     package.__path__ = [str(REPO_ROOT / "utils")]
     monkeypatch.setitem(sys.modules, package.__name__, package)
     _load(

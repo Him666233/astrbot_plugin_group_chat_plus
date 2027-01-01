@@ -20,222 +20,52 @@
 15. 🆕 群聊等待窗口 - 概率通过后短暂等待，批量收集同一用户的多条消息再统一回复（v1.2.0新增）
 16. 🆕 通用第三方提示词保留 — 差分法自动识别并保留所有其他插件注入到 system_prompt/contexts/prompt 的内容，清晰的边界标记确保 AI 不会混淆不同插件的信息
 
-缓存工作原理：
-- 未通过筛选的消息先放入缓存
-- AI回复时一次性转存到官方系统并清空缓存
-- 自动清理超过30分钟的旧消息，最多保留10条
-- 第三方插件兼容：在 LLM 请求最终发出前，通过差分比对保留所有其他插件注入的提示词（无论何种插件），去除平台重复内容，以清晰分隔标记呈现给 AI
+1.0 维护说明
+- 旧 enabled_groups 默认按白名单生效，支持改为黑名单。两种模式空名单均不限制群聊。
+- 同一账号和完整会话串行结算普通回复，Smart 与等待窗口保留原有收集行为。
+- 只把平台确认已发送的回复写入历史，按已保存的消息身份清理缓存。
+- gcp_reset_here 与 gcp_reset 分别记录会话和全局历史截止时间。读取官方对话、
+  原生平台记录及本地备份时均应用截止时间，不删除 AstrBot 自己的数据库记录。
+- 首次 Web 登录需改密。可选 TOTP 仅通过 AstrBot 插件配置管理。
+- 私信功能尚未完成，建议保持关闭。当前版本及兼容声明见 metadata.yaml。
 
-使用提示：
-- 只在群聊生效，私聊消息不处理
-- enabled_groups留空=全部群启用，填群号=仅指定群启用
-- @消息会跳过所有判断直接回复
+作者 Him666233
 
-作者: Him666233
-版本: V1.2.3.hotfix.2
-
-v1.2.1 更新内容：
-- 🆕 Web管理面板 - 全新可视化管理界面，支持JWT认证、访问日志、统计图表、IP安全管理
-- 🆕 回复密度限制 - 限制短时间内回复次数，避免刷屏，支持软限制与AI提示
-- 🆕 消息质量预判 - 根据消息质量（疑问句加权/水聊降权）动态调整回复概率
-- 🆕 欢迎消息解析 - 支持解析群成员入群欢迎消息，可选概率跳过或完整处理
-- 🆕 主动对话AI判断 - 主动发起对话前用AI判断当前时机是否合适
-- 🆕 忽略@全体成员 - 支持过滤@all消息避免无效触发
-- 🆕 历史截止时间戳 - 执行插件清除指令(gcp_reset/gcp_reset_here)后记录截止时间戳，读取platform_message_history时自动过滤截止点之前的旧消息（解决AstrBot /reset不清platform_message_history的问题）
-- 🆕 多工具调用兼容 - 支持AI在单次推理中调用多个工具/多轮工具调用，按实际执行顺序将文本与工具调用记录交错保存到对话历史
-
-v1.2.0 更新内容：
-- 🆕 群聊等待窗口 - 普通消息通过概率筛选后，bot短暂等待（可配置）同一用户后续消息
-- 🆕 消息批量处理 - 等待窗口期间收集到的消息直接缓存，窗口结束后AI一次性处理所有内容
-- 🆕 智能中断机制 - 窗口期内收到@消息立即结束等待，@消息走正常快速回复流程
-- 🆕 关键词"打掉"机制 - 窗口期内的关键词触发消息降级为普通缓存，不再单独触发
-- 🆕 多用户并发支持 - 每个用户独立计数和计时，互不干扰，支持配置最大并发窗口数
-
-v1.1.2 更新内容：
-- 🆕 关键词智能模式 - 新增配置选项，开启后触发关键词时只跳过概率筛选，但保留AI读空气判断
-- 📝 允许用户自主选择关键词触发的处理方式：完全强制回复 or AI智能判断
-
-v1.1.0 更新内容：
-- 🆕 主动对话功能 - AI会在长时间沉默后主动发起新话题
-- 🆕 临时概率提升 - AI主动发言后短暂提升回复概率，模拟真人"等待回应"行为
-- 🆕 时间段控制 - 可设置禁用时段（如深夜），支持平滑过渡
-- 🆕 用户活跃度检测 - 避免在死群突然说话
-- 🆕 连续失败保护 - 主动发言无人理会自动进入冷却
-- 🆕 特殊提示词处理 - 主动对话提示词保留到历史，让AI理解上下文
-- 🆕 回复后戳一戳 - AI回复后根据概率戳一戳发送者（仅QQ+aiocqhttp）
-
-v1.0.9 更新内容：
-- 新增戳一戳消息处理功能（仅支持QQ平台+aiocqhttp）
-- 支持三种模式：ignore(忽略)、bot_only(仅戳机器人)、all(所有戳一戳)
-- 添加戳一戳系统提示词，帮助AI正确理解戳一戳场景
-- 在保存历史时自动过滤戳一戳提示词
+历史版本请参阅 CHANGELOG.md。当前使用方法和默认设置见 README 和配置参考。
 """
 
-import random
-import time
-from datetime import datetime, timedelta, timezone
-import copy
-import sys
-import hashlib
 import asyncio
+import copy
+import hashlib
 import json
 import os
+import random
 import re
 import shutil
-from pathlib import Path
-from typing import List, Optional, Any
+import sys
+import time
 from collections import OrderedDict
-import aiohttp
-from astrbot.api import logger
+from datetime import datetime
+from functools import wraps
+from pathlib import Path
+from typing import Any, List, Optional
 
-
-from astrbot.api.all import *
+from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import filter
-from astrbot.core.star.star_tools import StarTools
 
-# 导入消息组件类型
-from astrbot.core.message.components import Plain, At, AtAll
-from astrbot.core.message.message_event_result import MessageChain
+from .compat_api.astrbot_api.astrbot_api_main import (
+    AstrBotMessage, AstrMessageEvent, At, AtAll, Context, Plain, ProviderRequest, Star, StarTools,
+)
 
 # 🆕 逐插件上下文追踪（最小化 monkey-patch）
-import astrbot.core.pipeline.context as _gcp_pipeline_context
 from astrbot.core.star.star_handler import (
     EventType as _GcpEventType,
     star_handlers_registry as _gcp_registry,
 )
 from astrbot.core.star.star import star_map as _gcp_star_map
 
-# 导入 ProviderRequest 类型用于类型判断
-from astrbot.core.provider.entities import ProviderRequest
-
-# ── 逐插件追踪：模块级状态与工具函数 ──
-
-_gcp_original_call_event_hook = None  # 保留占位，已不再使用 monkey-patch
-_gcp_handler_wrapping_installed = False  # handler 包装是否已安装
-
-
-def _gcp_context_fp(msg) -> str:
-    """快速 context 消息指纹（用于逐插件 diff 去重）。"""
-    if not isinstance(msg, dict):
-        return ""
-    try:
-        c = msg.get("content", "")
-        if isinstance(c, list):
-            c = json.dumps(c, ensure_ascii=False, sort_keys=True)
-        return f"{msg.get('role', '') or ''}\n{str(c or '')}".strip()
-    except Exception:
-        return ""
-
-
-async def _gcp_instrumented_call_event_hook(event, hook_type, *args, **kwargs):
-    """[已弃用] 旧版 monkey-patch 逐插件追踪方案。
-
-    原通过替换 call_event_hook 实现，但因 Python from-import 语义导致
-    monkey-patch 无法影响各调用方模块的本地绑定，实际上从未生效。
-
-    新版方案（V1.2.3.hotfix.2-Beta-11+）已改为 _install_per_plugin_context_tracking
-    中直接包装每个 handler 的 .handler 函数，每个 wrapper 独立快照+写入 event extras，
-    不再依赖全局 monkey-patch。此函数保留仅供历史参考，不会再被调用。
-    """
-    if hook_type != _GcpEventType.OnLLMRequestEvent or not args:
-        return await _gcp_original_call_event_hook(event, hook_type, *args, **kwargs)
-
-    req = args[0]
-    try:
-        handlers = _gcp_registry.get_handlers_by_event_type(
-            hook_type,
-            plugins_name=event.plugins_name,
-        )
-    except Exception:
-        return await _gcp_original_call_event_hook(event, hook_type, *args, **kwargs)
-
-    per_plugin = OrderedDict()
-    _name_counts: dict[str, int] = {}  # 防止同名碰撞
-    for handler in handlers:
-        # 解析插件名（三层回退：star_map.name → module_path → "unknown"）
-        try:
-            md = _gcp_star_map.get(handler.handler_module_path)
-            raw_name = md.name if md else handler.handler_module_path
-        except Exception:
-            raw_name = handler.handler_module_path or "unknown"
-
-        # 确保键唯一：同名时追加序号（#2, #3...），绝不让两个插件共享一个 entry
-        if raw_name in _name_counts:
-            _name_counts[raw_name] += 1
-            plugin_name = f"{raw_name} #{_name_counts[raw_name]}"
-        else:
-            _name_counts[raw_name] = 1
-            plugin_name = raw_name
-
-        # 快照 before（contexts + prompt）
-        try:
-            ctx_before = list(req.contexts) if isinstance(req.contexts, list) else []
-        except Exception:
-            ctx_before = []
-        try:
-            prompt_before = req.prompt or ""
-        except Exception:
-            prompt_before = ""
-
-        # 执行 handler（核心，不能跳过）
-        try:
-            await handler.handler(event, *args, **kwargs)
-        except BaseException:
-            logger.error(f"[逐插件追踪] handler 异常: {plugin_name}", exc_info=True)
-
-        # 快照 after → 计算新增 context（逐条指纹去重）
-        try:
-            ctx_after = list(req.contexts) if isinstance(req.contexts, list) else []
-            before_fps = {_gcp_context_fp(m) for m in ctx_before}
-            before_fps.discard("")
-            added = []
-            seen = set(before_fps)
-            for m in ctx_after:
-                fp = _gcp_context_fp(m)
-                if fp and fp not in seen:
-                    seen.add(fp)
-                    added.append(copy.deepcopy(m) if isinstance(m, dict) else m)
-        except Exception:
-            added = []
-
-        # 快照 after → 计算 prompt 增量
-        try:
-            prompt_after = req.prompt or ""
-            prompt_delta = ""
-            if prompt_after != prompt_before:
-                if prompt_before and prompt_after.startswith(prompt_before):
-                    prompt_delta = prompt_after[len(prompt_before) :]
-                elif prompt_before and prompt_after.endswith(prompt_before):
-                    prompt_delta = prompt_after[: -len(prompt_before)]
-                else:
-                    prompt_delta = ""  # 无法可靠提取增量，跳过
-        except Exception:
-            prompt_delta = ""
-
-        if added or prompt_delta:
-            entry = {"contexts_added": added} if added else {}
-            if prompt_delta:
-                entry["prompt_added"] = prompt_delta
-            per_plugin[plugin_name] = entry
-
-        if event.is_stopped():
-            break
-
-    try:
-        if per_plugin:
-            event.set_extra("_gcp_per_plugin_injections", per_plugin)
-    except Exception:
-        pass
-
-    return event.is_stopped()
-
-
-# 导入 aiocqhttp 相关类型
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
-)
-from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_platform_adapter import (
-    AiocqhttpAdapter,
 )
 
 # 导入所有工具模块
@@ -259,7 +89,7 @@ from .utils import (
     TimePeriodManager,  # v1.1.0: 时间段管理器
     HumanizeModeManager,  # 🆕 v1.2.0: 拟人增强模式管理器
     CooldownManager,  # 🆕 v1.2.0: 注意力冷却机制管理器
-    PlatformLTMHelper,  # 🆕 v1.2.0: 平台 LTM 辅助（获取平台图片描述）
+    PlatformLTMHelper,  # 🆕 v1.2.0: 平台群聊上下文辅助（获取平台图片描述）
     MessageCacheManager,  # 🆕 v1.2.0: 消息缓存管理器
     EmojiDetector,  # 🆕 v1.2.0: 表情包检测器
     EMOJI_MARKER,  # 🆕 v1.2.0: 表情包标记常量
@@ -269,28 +99,108 @@ from .utils import (
     MessageQualityScorer,  # 🆕 v1.2.1: 消息质量预判器
     SmartConcurrentManager,  # 🆕 v1.2.2-hotfix.1: 智能并发合并管理器
     SystemPromptRewriter,  # 🆕 v1.2.2-hotfix.1: system_prompt 重写增强
+    IdentityPromptBuilder,  # 身份提示模块
+    GroupRoleResolver,  # 🆕 群身份角色解析模块
 )
 from .utils.image_description_cache import (
     ImageDescriptionCache,
 )  # 🆕 v1.2.0: 图片描述缓存
 from .utils._session_guard import emit_plugin_metadata as _emit_fingerprint
 from .utils.content_filter import ContentFilterManager  # 🆕 v1.2.0: AI回复内容过滤器
+from .utils.group_policy import GroupPolicy
+from .utils.session_scope import onebot_account, raw_id, source_id, state_id
+from .utils.reply_order import ReplyOrder
+from .utils.reply_handler import PLUGIN_REQUEST_MARKER
+from .utils.reply_delivery import ReplyDelivery
+from .web import WebAuthDataError, WebDependencyError
+from .web.dashboard_port import dashboard_port_conflict
 from .private_chat import PrivateChatMain  # 🆕 私信功能主处理模块
 
 
-@register(
-    "astrbot_plugin_group_chat_plus",
-    "Him666233",
-    "一个以AI读空气为主的群聊聊天效果增强插件",
-    "V1.2.3.hotfix.2",
-    "https://github.com/Him666233/astrbot_plugin_group_chat_plus",
-)
+def _gcp_context_fp(msg) -> str:
+    """快速 context 消息指纹（用于逐插件 diff 去重）。"""
+    if not isinstance(msg, dict):
+        return ""
+    try:
+        c = msg.get("content", "")
+        if isinstance(c, list):
+            c = json.dumps(c, ensure_ascii=False, sort_keys=True)
+        return f"{msg.get('role', '') or ''}\n{str(c or '')}".strip()
+    except Exception:
+        return ""
+
+
 class ChatPlus(Star):
     """
-    群聊增强插件主类
-
-    采用事件监听而非消息拦截，确保与其他插件兼容
+    自 V1.2.4 起，Chat Plus 1.0 系列进入维护阶段。后续更新仅限于缺陷修复、安全维护和平台适配，不再新增功能。2.0 重构版接替 1.0 成为主线版本。
+    可在 AstrBot 插件配置中设置群聊名单和 Web 二次验证。
+    管理指令 gcp_reset_here、gcp_reset 和 gcp_clear_image_cache 默认仅允许 AstrBot 管理员执行。
     """
+
+    # 平台重载时旧事件协程可能仍在等待。只停止本插件的旧轮次，不取消平台事件。
+    _retired = False
+    _RESET_PATH_FORBIDDEN_CHARS = frozenset('/\\\x00<>:"|?*')
+
+    @staticmethod
+    def _is_path_relative_to(base: Path, target: Path) -> bool:
+        try:
+            target.relative_to(base)
+            return True
+        except ValueError:
+            return False
+
+    @classmethod
+    def _is_path_within_root(cls, root: Path, target: Path) -> bool:
+        try:
+            real_root = Path(root).resolve()
+            real_target = Path(target).resolve()
+        except Exception:
+            return False
+        return cls._is_path_relative_to(real_root, real_target)
+
+    @staticmethod
+    def _get_plugin_data_root() -> Path | None:
+        try:
+            data_dir = StarTools.get_data_dir()
+            if not data_dir:
+                return None
+            return Path(str(data_dir)).resolve()
+        except Exception:
+            logger.warning("【安全防护】解析插件数据目录失败", exc_info=True)
+            return None
+
+    @classmethod
+    def _normalize_reset_path_segment(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text or len(text) > 180:
+            return None
+        if text in {".", ".."} or ".." in text:
+            return None
+        if any(ch in cls._RESET_PATH_FORBIDDEN_CHARS or ord(ch) < 32 for ch in text):
+            return None
+        return text
+
+    @classmethod
+    def _resolve_safe_session_history_path(
+        cls, platform_name: Any, is_private: bool, chat_id: Any
+    ) -> Path | None:
+        data_root = cls._get_plugin_data_root()
+        if data_root is None:
+            return None
+
+        safe_platform = cls._normalize_reset_path_segment(platform_name)
+        safe_chat_id = cls._normalize_reset_path_segment(chat_id)
+        if safe_platform is None or safe_chat_id is None:
+            return None
+
+        chat_history_root = data_root / "chat_history"
+        chat_type = "private" if is_private else "group"
+        target = chat_history_root / safe_platform / chat_type / f"{safe_chat_id}.json"
+        if not cls._is_path_within_root(chat_history_root, target):
+            return None
+        return target
 
     @staticmethod
     def _normalize_prompt_text(text: Any) -> str:
@@ -376,30 +286,122 @@ class ChatPlus(Star):
             }
 
     @staticmethod
+    def _is_platform_group_context_extra_part(part: Any) -> bool:
+        """仅识别 AstrBot GroupChatContext 注入的群聊历史块。"""
+        text = getattr(part, "text", None)
+        if not isinstance(text, str) or not text:
+            return False
+
+        lowered = text.lower()
+        has_system_reminder_frame = (
+            "<system_reminder>" in lowered and "</system_reminder>" in lowered
+        )
+        has_context_markers = (
+            "--- begin context" in lowered and "--- end context" in lowered
+        )
+        has_platform_record = bool(
+            re.search(r"\[[^\]\n]+/\d{2}:\d{2}:\d{2}\]:", text)
+        )
+
+        # L1: 当前 4.25.2 GroupChatContext 精确文案。
+        if (
+            "Belows are group chat context after your last reply" in text
+            and has_system_reminder_frame
+            and has_context_markers
+            and has_platform_record
+        ):
+            return True
+
+        # L2: 收紧后的结构兜底。必须是 system_reminder 包裹的 group chat
+        # context 块，并且包含平台群聊记录格式，避免误删第三方自定义分块。
+        has_group_context_frame = (
+            has_system_reminder_frame
+            and "group chat" in lowered
+            and has_context_markers
+        )
+        if not has_group_context_frame:
+            return False
+
+        return has_platform_record
+
+    @staticmethod
     def _looks_like_known_runtime_text(text: str) -> bool:
         if not text:
             return False
         runtime_markers = (
+            # ── 平台指令收尾标记 ──
             "请开始回复：",
+            "请开始回复:",
+            "请开始判断",
+            # ── [系统信息-*] 平台注入的身份/环境/状态标记 ──
             "[系统信息-当前对话对象]",
-            "【禁止重复-你的历史回复】",
-            "【📦近期未回复】",
+            "[系统信息-当前发送者]",
+            "[系统信息-自身身份]",
+            "[系统信息-当前环境]",
+            "[系统信息-时间与活跃度]",
+            "[系统信息-关键词触发]",
+            "[系统信息-兴趣话题]",
+            "[系统信息-对话疲劳]",
+            "[系统信息-主动对话上下文]",
+            "[系统信息-回复密度]",
+            "[系统信息-最近未接上对话]",
+            "[系统信息-Smart并发追加消息]",
+            # ── [系统指令-*] 平台注入的指令标记 ──
+            "[系统指令-历史上下文识别]",
+            # ── [系统提示-*] 平台注入的提示标记 ──
             "[系统提示-工具提醒开始]",
             "[系统提示-工具提醒结束]",
+            "[系统提示-Smart并发决策]",
             "[系统提示-Smart并发]",
+            "[系统提示-对话收尾]",
+            "[系统提示-单独无信息@消息上下文提醒]",
+            # ── [系统-*] 一次性注入块标记 ──
+            "[系统-工具调用指引开始]",
+            "[系统-工具调用指引结束]",
+            "[系统-Skills开始]",
+            "[系统-Skills结束]",
+            "[系统-情绪提示开始]",
+            "[系统-情绪提示结束]",
+            # ── 平台其他标记 ──
+            "[Smart合并]",
+            "[空@补充提示]",
+            "[戳一戳提示]",
+            "[戳过对方提示]",
+            "[当前时间:",
+            "[User ID:",
+            "[当前情绪状态:",  # 旧版平台情绪格式（非 emotionai 插件的新格式）
+            "[以下是系统行为指令",
+            "【当前人格设定】",
+            "【禁止重复-你的历史回复】",
+            "【📦近期未回复】",
+            "=== 以上全部是历史消息",
+            "=== 【重要】以下是当前新消息",
+            # ── 插件自身的第三方包装标记（不应在差分时被误认为新的第三方内容） ──
             "[第三方插件补充信息]",
             "[第三方插件补充信息结束]",
+            "[第三方插件补充 - ",  # 逐插件具名 prompt（含开始/结束两种，用前缀统一匹配）
+            "[第三方插件片段 ",  # 旧差分编号片段（含开始/结束两种，用前缀统一匹配）
             "[第三方插件注入上下文]",
+            "[第三方插件注入上下文 结束]",
+            "[第三方插件注入上下文 - ",  # 逐插件具名上下文（含开始/结束两种，用前缀统一匹配）
         )
         if any(marker in text for marker in runtime_markers):
             return True
-        # 平台 LTM 注入特征检测：需要同时命中 header 短语 + 条目格式 [name/HH:MM:SS]:
+        # 旧版平台 LTM 注入特征检测：需要同时命中 header 短语 + 条目格式 [name/HH:MM:SS]:
         # 单靠 header 短语可能误匹配第三方插件内容，加上条目格式确保精确识别
         if "You are now in a chatroom" in text:
             import re
 
             if re.search(r"\[\S+?/\d{2}:\d{2}:\d{2}\]:", text):
                 return True
+        # 旧版 AstrBot LongTermMemory active_reply 会把当前消息包装成
+        # "Now, a new message is coming: `...`. Please react to it."。
+        # 这属于平台重复上下文包装，不应被当作第三方插件提示词保留下来。
+        if (
+            "Now, a new message is coming:" in text
+            and "Please react to it." in text
+        ):
+            return True
         return False
 
     @staticmethod
@@ -534,7 +536,7 @@ class ChatPlus(Star):
 
     @staticmethod
     def _is_valid_context_message(message: Any) -> bool:
-        """差分法：任何有 role 和 content 且非平台 LTM 格式的 dict 消息都保留。
+        """差分法：任何有 role 和 content 且非旧版平台 LTM 格式的 dict 消息都保留。
         不再使用关键词启发式过滤。"""
         if not isinstance(message, dict):
             return False
@@ -628,8 +630,10 @@ class ChatPlus(Star):
         for plugin_name, injections in per_plugin_injections.items():
             # 收集该插件所有文本注入：仅 prompt
             # 注意：不包括 system_prompt_added（SystemPromptRewriter 已保留在 merged_system_prompt 中），
-            # 也不包括 extra_parts_added（原始 TextPart 仍在 req.extra_user_content_parts 中被框架拼到用户消息后）。
-            # 两者均无需再往 prompt 追加，否则 AI 看到重复内容。
+            # 也不包括 extra_parts_added：第三方插件注入到 req.extra_user_content_parts 的
+            # TextPart 由框架自动拼接到用户消息末尾，插件 on_llm_request 末尾的 GCC 过滤逻辑
+            # （L1/L2 双层匹配）会在移除 GCC 注入块的同时保留这些第三方 parts，
+            # 因此无需在 prompt 文本中重复追加，否则 AI 看到重复内容。
             text_parts = []
             prompt_delta = injections.get("prompt_added", "")
             if prompt_delta and prompt_delta.strip():
@@ -829,10 +833,11 @@ class ChatPlus(Star):
         标记隔离。不再依赖 monkey-patch call_event_hook（Python from-import
         语义下该方案无效）。
         """
-        global _gcp_handler_wrapping_installed
-        if _gcp_handler_wrapping_installed:
+        if getattr(self, "_tracking_stopped", False):
             return
-        _gcp_handler_wrapping_installed = True
+        first_install = not hasattr(self, "_tracked_handlers")
+        if first_install:
+            self._tracked_handlers = {}
 
         try:
             handlers = _gcp_registry.get_handlers_by_event_type(
@@ -846,9 +851,14 @@ class ChatPlus(Star):
             )
             return
 
+        # 插件可能独立卸载或重载，及时释放不再注册的旧回调。
+        active = {id(item) for item in handlers}
+        self._tracked_handlers = {
+            key: item for key, item in self._tracked_handlers.items() if key in active
+        }
         wrapped_count = 0
         for handler in handlers:
-            if getattr(handler, "_gcp_tracking_wrapped", False):
+            if getattr(handler.handler, "_gcp_tracking_wrapped", False):
                 continue
             # 跳过本插件自己的 handler
             if (
@@ -860,11 +870,16 @@ class ChatPlus(Star):
                 handler.handler_module_path
                 and "astrbot.core" in handler.handler_module_path
             ):
-                continue  # 跳过框架内置 handler（如平台 LTM）
+                continue  # 跳过框架内置 handler（如平台群聊上下文）
+            if (
+                handler.handler_module_path
+                and "astrbot.builtin_stars.astrbot" in handler.handler_module_path
+            ):
+                continue  # 跳过 AstrBot 内置 LTM/GCC，避免把平台上下文记作第三方注入
 
             original = handler.handler
-            handler._gcp_tracking_wrapped = True
 
+            @wraps(original)
             async def _make_tracking_wrapper(
                 event,
                 *args,
@@ -872,7 +887,7 @@ class ChatPlus(Star):
                 __h=handler,
                 **kwargs,
             ):
-                if not args:
+                if not args or not event.get_extra(PLUGIN_REQUEST_MARKER, False):
                     return await __original(event, *args, **kwargs)
                 req = args[0]
                 try:
@@ -917,7 +932,7 @@ class ChatPlus(Star):
                     extra_before = []
 
                 # 执行原始 handler
-                await __original(event, *args, **kwargs)
+                outcome = await __original(event, *args, **kwargs)
 
                 # 快照 after → 计算新增 context
                 try:
@@ -997,7 +1012,7 @@ class ChatPlus(Star):
                     and not sys_delta
                     and not extra_added
                 ):
-                    return
+                    return outcome
 
                 # 解析插件名
                 try:
@@ -1008,23 +1023,54 @@ class ChatPlus(Star):
 
                 # 立即存入 event extras（后续 handler 可读取）
                 per_plugin = event.get_extra("_gcp_per_plugin_injections") or {}
-                if plugin_name not in per_plugin:
-                    entry = {}
-                    if added:
-                        entry["contexts_added"] = added
-                    if prompt_delta:
-                        entry["prompt_added"] = prompt_delta
-                    if img_added:
-                        entry["image_urls_added"] = img_added
-                    if aud_added:
-                        entry["audio_urls_added"] = aud_added
-                    if sys_delta:
-                        entry["system_prompt_added"] = sys_delta
-                    if extra_added:
-                        entry["extra_parts_added"] = extra_added
+                entry = {}
+                if added:
+                    entry["contexts_added"] = added
+                if prompt_delta:
+                    entry["prompt_added"] = prompt_delta
+                if img_added:
+                    entry["image_urls_added"] = img_added
+                if aud_added:
+                    entry["audio_urls_added"] = aud_added
+                if sys_delta:
+                    entry["system_prompt_added"] = sys_delta
+                if extra_added:
+                    entry["extra_parts_added"] = extra_added
+
+                existing = per_plugin.get(plugin_name)
+                if existing is None:
                     per_plugin[plugin_name] = entry
+                else:
+                    for _key in (
+                        "contexts_added",
+                        "image_urls_added",
+                        "audio_urls_added",
+                        "extra_parts_added",
+                    ):
+                        values = entry.get(_key) or []
+                        if not values:
+                            continue
+                        bucket = existing.setdefault(_key, [])
+                        for value in values:
+                            if value not in bucket:
+                                bucket.append(value)
+                    for _key in ("prompt_added", "system_prompt_added"):
+                        value = entry.get(_key)
+                        if not value:
+                            continue
+                        current = existing.get(_key, "")
+                        if not current:
+                            existing[_key] = value
+                        elif value not in current:
+                            existing[_key] = current.rstrip() + "\n" + value.lstrip()
+
+                if entry:
                     event.set_extra("_gcp_per_plugin_injections", per_plugin)
 
+                return outcome
+
+            _make_tracking_wrapper._gcp_tracking_wrapped = True
+            self._tracked_handlers[id(handler)] = (handler, original, _make_tracking_wrapper)
             handler.handler = _make_tracking_wrapper
             wrapped_count += 1
 
@@ -1033,6 +1079,16 @@ class ChatPlus(Star):
                 f"[逐插件追踪] 已包装 {wrapped_count} 个 OnLLMRequest handlers"
                 "（直接 handler 包装模式）"
             )
+        elif first_install and self.debug_mode:
+            logger.info("[逐插件追踪] 未发现可包装的第三方 OnLLMRequest handlers")
+
+    def _restore_request_handlers(self):
+        """只撤销本实例安装且仍处于最外层的包装，保留其他插件后续变更。"""
+        self._tracking_stopped = True
+        for handler, original, wrapper in getattr(self, "_tracked_handlers", {}).values():
+            if handler.handler is wrapper:
+                handler.handler = original
+        self._tracked_handlers = {}
 
     def __init__(self, context: Context, config: AstrBotConfig):
         """
@@ -1056,7 +1112,9 @@ class ChatPlus(Star):
         # === 基础配置 ===
         self.enable_group_chat = config.get("enable_group_chat", True)  # 群聊功能总开关
         self.debug_mode = config.get("enable_debug_log", False)  # 调试日志开关
-        self.enabled_groups = config.get("enabled_groups", [])  # 启用的群组列表
+        self.group_policy = GroupPolicy.from_config(config)
+        self.enabled_groups = sorted(self.group_policy.entries)
+        self.enabled_groups_mode = self.group_policy.mode
 
         # === 概率相关配置 ===
         self.initial_probability = config.get(
@@ -1098,6 +1156,9 @@ class ChatPlus(Star):
         self.decision_ai_provider_id = config.get(
             "decision_ai_provider_id", ""
         )  # 读空气AI提供商ID
+        self.decision_ai_fallback_provider_ids = config.get(
+            "decision_ai_fallback_provider_ids", []
+        )  # 判断型AI备用提供商（读空气/主动对话预判断/频率判断三处共用，留空=不启用）
         self.decision_ai_include_persona = config.get(
             "decision_ai_include_persona", True
         )  # 读空气AI默认包含当前会话人格
@@ -1142,6 +1203,29 @@ class ChatPlus(Star):
         self.include_sender_info = config.get(
             "include_sender_info", True
         )  # 包含发送者信息
+        self.include_environment_info = config.get(
+            "include_environment_info", False
+        )  # 发送者消息附加当前环境信息（需 include_sender_info 开启）
+        self.enable_group_role_display = config.get(
+            "enable_group_role_display", False
+        )  # 🆕 群身份标签显示
+
+        # === 身份提示配置 ===
+        self.enable_identity_prompt = config.get(
+            "enable_identity_prompt", False
+        )  # 🧬 启用AI身份提示
+        self.identity_prompt_ai_targets = config.get(
+            "identity_prompt_ai_targets", "all_four"
+        )  # 🧬 身份提示-目标AI选择
+        self.identity_prompt_include_group_info = config.get(
+            "identity_prompt_include_group_info", False
+        )  # 🧬 身份提示-包含当前环境信息
+        self.identity_prompt_save_to_history = config.get(
+            "identity_prompt_save_to_history", False
+        )  # 🧬 身份提示-保存回复时附加身份信息
+        self.identity_prompt_save_group_mode = config.get(
+            "identity_prompt_save_group_mode", "identity_only"
+        )  # 🧬 身份提示-保存附加信息的模式
 
         # 单独的、不包含任何信息的 @ 消息：最近回复关联窗口配置
         _single_at_link_max_messages_raw = config.get(
@@ -1531,6 +1615,9 @@ class ChatPlus(Star):
         self.image_to_text_timeout = config.get(
             "image_to_text_timeout", 60
         )  # 图片转文字超时时间
+        self.image_to_text_fallback_provider_ids = config.get(
+            "image_to_text_fallback_provider_ids", []
+        )  # 图片转文字AI备用提供商（留空=不启用备用）
         self.max_images_per_message = max(
             1, min(config.get("max_images_per_message", 10), 50)
         )  # 单条消息最大处理图片数（硬限制1-50）
@@ -1597,7 +1684,7 @@ class ChatPlus(Star):
         )  # 启用工具文本提醒（仅 prompt 文字，不影响实际工具注入）
         self.tools_reminder_persona_filter = config.get(
             "tools_reminder_persona_filter", False
-        )  # 工具按人格过滤（同时影响文本提醒和实际工具集，补偿平台因无 conversation 跳过的人格过滤）
+        )  # 仅过滤工具提醒文本；不拦截、不裁剪实际 func_tool 工具集
 
         # === 关键词配置 ===
         self.trigger_keywords = config.get("trigger_keywords", [])  # 触发关键词列表
@@ -2070,6 +2157,9 @@ class ChatPlus(Star):
         self.proactive_ai_judge_timeout = config.get(
             "proactive_ai_judge_timeout", 15
         )  # 主动对话AI预判断超时时间
+        self.proactive_gen_fallback_provider_ids = config.get(
+            "proactive_gen_fallback_provider_ids", []
+        )  # 主动对话生成AI备用提供商（留空=不启用备用）
         self.enable_proactive_ai_reasoning = config.get(
             "enable_proactive_ai_reasoning", False
         )  # 主动对话判断AI额外推理模式
@@ -2355,6 +2445,14 @@ class ChatPlus(Star):
             "typing_delay_timeout_warning", 5
         )  # 打字延迟超时警告
 
+        # === 工具调用记录配置 ===
+        self.tool_call_max_args_length = config.get(
+            "tool_call_max_args_length", 5000
+        )  # 🔧 工具调用参数最大保存长度（单次）
+        self.tool_call_max_result_length = config.get(
+            "tool_call_max_result_length", 10000
+        )  # 🔧 工具调用结果最大保存长度（单次）
+
         # === 否定词检测配置 ===
         self.enable_negation_detection = config.get(
             "enable_negation_detection", True
@@ -2438,7 +2536,7 @@ class ChatPlus(Star):
         # ║                                                                  ║
         # ║      astrbot_plugin_self_learning（自学习插件）通过             ║
         # ║      getattr(plugin, "xxx") 直接读取这三个属性来发现和          ║
-        # ║      连接本插件的 Web 面板。                                    ║
+        # ║      连接本插件的 Web 面板。                                    ║
         # ║                                                                  ║
         # ║      参考文件（自学习插件侧）：                                  ║
         # ║      webui/services/integration_service.py                      ║
@@ -2449,27 +2547,16 @@ class ChatPlus(Star):
         # ╚══════════════════════════════════════════════════════════════════╝
         self.enable_web_panel = config.get("enable_web_panel", False)
         self.web_panel_port = config.get("web_panel_port", 1451)
-        self.web_panel_host = config.get("web_panel_host", "0.0.0.0")
+        self.web_panel_host = config.get("web_panel_host", "127.0.0.1")
         self.web_panel_reset_password = config.get("web_panel_reset_password", False)
         self._web_server = None  # Web 面板服务器实例
 
         # ========== 配置参数集中提取区块结束 ==========
 
-        # === 桌面端检测（多重策略 + 用户可配置） ===
+        # 桌面端标记只用于识别和展示，监听、数据路径和重载统一跟随平台。
         self.desktop_mode_setting = config.get("desktop_mode", "auto")
         self.is_desktop_mode = self._detect_desktop_mode(config)
 
-        # Dashboard 配置与重启 URL
-        self.dbc = self.context.get_config().get("dashboard", {})
-        self.host = self.dbc.get("host", "127.0.0.1")
-        self.port = self.dbc.get("port", 6185)
-        if os.environ.get("DASHBOARD_PORT"):
-            self.port = int(os.environ.get("DASHBOARD_PORT"))
-        if self.host in ("0.0.0.0", "localhost", "::1"):
-            self.host = "127.0.0.1"
-        self.restart_url = f"http://{self.host}:{self.port}/api/stat/restart-core"
-
-        # 统一设置详细日志开关到本插件的 utils 包及其子模块（使用相对导入，避免命名冲突）
         try:
             import importlib
             import pkgutil
@@ -2626,6 +2713,7 @@ class ChatPlus(Star):
             debug_mode=self.debug_mode,
             include_timestamp=self.include_timestamp,
             include_sender_info=self.include_sender_info,
+            include_environment_info=self.include_environment_info,
         )
         # 🔧 为了兼容性，保留对原字典的引用（指向缓存管理器的内部字典）
         # 这样旧代码仍然可以访问 self.pending_messages_cache[chat_id]
@@ -2635,6 +2723,7 @@ class ChatPlus(Star):
         # 键使用 processing_id（插件本次处理实例ID），与平台重复推送去重ID解耦
         # 格式: {processing_id: chat_id}
         self.processing_sessions = {}
+        self._reply_order = ReplyOrder()
 
         # 🔧 并发控制锁，保护 processing_sessions 的检查-标记流程，避免竞态条件
         self.concurrent_lock = asyncio.Lock()
@@ -2650,6 +2739,10 @@ class ChatPlus(Star):
         # 格式: {chat_id: {"owner": str, "processing_id": str, "started_at": float}}
         self._chat_flow_owners = {}
 
+        # 已通过概率/强制触发筛选、但尚未进入 processing_sessions 的普通回复意图。
+        # 只用于阻止主动对话插入等待窗口、图片处理、读空气判断等普通回复前半段。
+        self._normal_flow_intent_sessions = {}
+
         # ⏳ 群聊等待窗口状态（v1.2.0）
         # key: (chat_id, user_id_str)
         # value: {"extra_count": int, "deadline": float, "force_complete": bool}
@@ -2658,6 +2751,8 @@ class ChatPlus(Star):
         self._group_wait_window_counter = (
             0  # 单调递增令牌，防止新窗口覆盖旧窗口后旧循环不退出
         )
+        # 追踪哪些 chat 有活跃窗口，供并发保护使用
+        self._group_wait_window_chats: set = set()
 
         # 🔧 并发保护：存储消息缓存快照，供 after_message_sent 使用
         # 格式: {message_id: cached_message_dict}
@@ -2668,6 +2763,9 @@ class ChatPlus(Star):
         self._idle_flush_tasks = {}
         # key: chat_id, value: {"unified_msg_origin": str, "platform_name": str, "is_private": bool, "chat_id": str, "self_id": str, "platform_id": str}
         self._idle_flush_meta = {}
+        # 记录 chat_key 对应的真实平台实例，供主动对话后台任务在无 event 时恢复 platform_id。
+        # 不改变 chat_key 本身，避免影响既有概率/主动对话状态。
+        self._chat_key_platform_meta = {}
 
         # 🆕 主动对话正在处理的会话标记（用于普通对话和主动对话之间的并发保护）
         # 格式: {chat_id: timestamp}，记录主动对话开始处理的时间
@@ -2699,18 +2797,14 @@ class ChatPlus(Star):
         # 格式: {chat_id: [{"content": "回复内容", "timestamp": 时间戳}]}
         # 最多保留最近5条回复，超过30分钟的自动清理
         self.recent_replies_cache = {}
-        self.raw_reply_cache = {}
-
-        # 🔧 多轮工具调用支持：累积AI回复文本
-        # 当AI先说话再调用工具再说话时，需要累积所有回复文本，
-        # 等agent真正完成后再统一保存，避免只保存第一段话
-        # 格式: {message_id: [原始文本1, 原始文本2, ...]}
+        self._deliveries: dict[str, ReplyDelivery] = {}
+        # 只累积投递已确认的正文，工具通知或尚未发送的草稿不入历史。
         self._pending_bot_replies: dict[str, list[str]] = {}
         # 最近一次明确回复的对象（群聊专用，用于单独无信息@消息的上下文强化）
         # 格式: {chat_id: {"user_id": str, "user_name": str, "timestamp": float, "reply_seq": int, "message_id": str, "confidence": str}}
         self._last_reply_targets = {}
         self._group_message_seq = {}
-        # agent完成标志：on_llm_response 设置，after_message_sent 消费
+        # Agent 完成标志由 on_agent_done 设置，旧平台回退到 on_llm_response。
         # 格式: set of message_ids
         self._agent_done_flags: set[str] = set()
 
@@ -2920,14 +3014,14 @@ class ChatPlus(Star):
 
         # ========== 日志输出 ==========
         logger.info("=" * 50)
-        logger.info("群聊增强插件已加载 - V1.2.3.hotfix.2")
+        logger.info("群聊增强插件 V1.2.4 已加载（1.0 维护分支）")
         logger.info(
             f"🔘 群聊功能总开关: {'✓ 已启用' if self.enable_group_chat else '✗ 已禁用'}"
         )
         logger.info(f"初始读空气概率: {self.initial_probability}")
         logger.info(f"回复后概率: {self.after_reply_probability}")
         logger.info(f"概率提升持续时间: {self.probability_duration}秒")
-        logger.info(f"启用的群组: {self.enabled_groups} (留空=全部)")
+        logger.info(f"群聊名单模式: {self.enabled_groups_mode}，条目数: {len(self.enabled_groups)}（空名单不限制）")
         logger.info(f"详细日志模式: {'开启' if self.debug_mode else '关闭'}")
 
         # 注意力机制配置（增强版）
@@ -3211,6 +3305,8 @@ class ChatPlus(Star):
             "interaction_score_decay_rate": self.interaction_score_decay_rate,
             # 主动对话基础配置
             "proactive_enabled_groups": self.proactive_enabled_groups,
+            "group_policy": self.group_policy,
+            "platform_meta": self._chat_key_platform_meta,
             "proactive_silence_threshold": self.proactive_silence_threshold,
             "proactive_cooldown_duration": self.proactive_cooldown_duration,
             "proactive_max_consecutive_failures": self.proactive_max_consecutive_failures,
@@ -3285,8 +3381,17 @@ class ChatPlus(Star):
             "proactive_ai_reasoning_log": self.proactive_ai_reasoning_log,
             "proactive_ai_reasoning_log_mode": self.proactive_ai_reasoning_log_mode,
             "decision_ai_provider_id": self.decision_ai_provider_id,
+            "decision_ai_fallback_provider_ids": self.decision_ai_fallback_provider_ids,
+            "proactive_gen_fallback_provider_ids": self.proactive_gen_fallback_provider_ids,
             "judgment_reasoning_start_marker": self.judgment_reasoning_start_marker,
             "judgment_reasoning_end_marker": self.judgment_reasoning_end_marker,
+            # 🧬 身份提示配置（传递给主动对话管理器）
+            "enable_identity_prompt": self.enable_identity_prompt,
+            "identity_prompt_ai_targets": self.identity_prompt_ai_targets,
+            "identity_prompt_include_group_info": self.identity_prompt_include_group_info,
+            "identity_prompt_save_to_history": self.identity_prompt_save_to_history,
+            "identity_prompt_save_group_mode": self.identity_prompt_save_group_mode,
+            "enable_group_role_display": self.enable_group_role_display,
         }
 
     def _emit_session_metadata(self):
@@ -3322,6 +3427,33 @@ class ChatPlus(Star):
             logger.warning(f"[戳一戳事件] 追加历史事件文本失败，已回退原文本: {e}")
             return base_text
 
+    @staticmethod
+    def _build_smart_follower_save_content(cached_msg: dict) -> str:
+        """
+        生成 Smart follower 落库时的用户内容区。
+
+        真实 poke notice 在 AstrBot 平台侧可能是空 message_str + Poke 组件。
+        正常情况下上游会把组件格式化为 [ComponentType.Poke]；这里保留一层兜底，
+        避免已经带有持久化戳一戳事件元数据的 follower 因 content 为空被跳过。
+        """
+        if not isinstance(cached_msg, dict):
+            return ""
+
+        content = ContextManager._content_to_safe_text(cached_msg.get("content", ""))
+        if content.strip():
+            return content
+
+        persistent_poke_event_text = ContextManager._content_to_safe_text(
+            cached_msg.get("persistent_poke_event_text", "")
+        )
+        poke_info = cached_msg.get("poke_info")
+        if persistent_poke_event_text.strip() or (
+            isinstance(poke_info, dict) and poke_info
+        ):
+            return "[ComponentType.Poke]"
+
+        return ""
+
     async def _save_poke_assistant_event(
         self,
         event: AstrMessageEvent,
@@ -3342,8 +3474,9 @@ class ChatPlus(Star):
             bot_id = event.get_self_id() or ""
             bot_name = "AI"
             try:
-                if hasattr(event, "get_self_name") and callable(event.get_self_name):
-                    bot_name = event.get_self_name() or "AI"
+                _resolved_bot_name = await IdentityPromptBuilder.resolve_self_name_async(event)
+                if _resolved_bot_name:
+                    bot_name = _resolved_bot_name
             except Exception:
                 pass
 
@@ -3357,7 +3490,15 @@ class ChatPlus(Star):
                 mention_info=None,
                 trigger_type=None,
                 poke_info=None,
+                include_environment_info=self.include_environment_info,
+                group_id=str(event.get_group_id() or ""),
+                group_name="",
             )
+
+            # 身份提示：附加保存前缀
+            _poke_id_prefix = await self._build_identity_save_prefix(event, str(event.get_group_id() or ""))
+            if _poke_id_prefix and formatted_poke_text:
+                formatted_poke_text = _poke_id_prefix + formatted_poke_text
 
             try:
                 await ContextManager.save_bot_message(
@@ -3464,7 +3605,6 @@ class ChatPlus(Star):
 
         启动主动对话功能的后台任务
         """
-        self.session = aiohttp.ClientSession()
         # 生成运行时签名，用于追踪插件实例状态
         self._session_sig = self._compute_session_integrity("init")
         self._emit_session_metadata()
@@ -3497,9 +3637,33 @@ class ChatPlus(Star):
         elif not self.enable_group_chat and self.proactive_enabled:
             logger.info("⏸️ [主动对话] 群聊功能总开关已关闭，跳过启动主动对话后台任务")
 
+        # ========== 启动注意力后台衰减任务 ==========
+        if self.enable_group_chat and self.enable_attention_mechanism:
+            try:
+                AttentionManager.start_background_decay()
+            except Exception as e:
+                logger.error(
+                    f"[注意力机制-后台衰减] 启动失败: {e}", exc_info=True
+                )
+        elif not self.enable_group_chat:
+            logger.info(
+                "[注意力机制-后台衰减] 群聊功能总开关已关闭，跳过启动"
+            )
+        else:
+            logger.info(
+                "[注意力机制-后台衰减] 注意力机制未启用，跳过启动（当前使用传统概率模式）"
+            )
+
         # 🌐 启动 Web 配置面板
         if self.enable_web_panel:
             try:
+                # 冷启动时插件先于 Dashboard 运行，不能抢占平台端口或提前重置密码。
+                if dashboard_port_conflict(self.context, self.web_panel_host, self.web_panel_port):
+                    logger.error(
+                        f"Chat Plus Web 未启动，端口 {self.web_panel_port} 与 AstrBot 管理页冲突。"
+                        "请在 AstrBot 插件配置中修改 web_panel_port 后重载插件。群聊功能不受影响。"
+                    )
+                    return
                 from .web.server import WebPanelServer
 
                 self._web_server = WebPanelServer(
@@ -3514,11 +3678,18 @@ class ChatPlus(Star):
                     self._web_server.auth_mgr.reset_to_default()
                     self.config["web_panel_reset_password"] = False
                     self.config.save_config()
-                    logger.info("🌐 Web 面板密码已重置，新密码已输出到日志")
+                    logger.info("🌐 Web 面板密码已重置，请读取插件数据目录中的 web_data/initial_password.txt")
 
                 await self._web_server.start()
+            except (WebDependencyError, WebAuthDataError) as exc:
+                logger.error(f"Chat Plus Web 未启动，群聊功能不受影响。{exc}")
+                self._web_server = None
             except Exception as e:
-                logger.error(f"🌐 Web 配置面板启动失败: {e}", exc_info=True)
+                # 配置错误不能通过 traceback 展开配置对象、口令或动态码密钥。
+                if isinstance(e, ValueError) and "二次验证" in str(e):
+                    logger.error(f"Web 面板未启动：{e}")
+                else:
+                    logger.error(f"Web 面板启动失败（{type(e).__name__}），请检查依赖、监听配置和文件权限")
                 self._web_server = None
 
     async def terminate(self):
@@ -3527,6 +3698,9 @@ class ChatPlus(Star):
 
         停止主动对话功能的后台任务并保存状态
         """
+        self._retired = True
+        self._reply_order.close()
+        self._restore_request_handlers()
         idle_flush_tasks = list(self._idle_flush_tasks.keys())
         for chat_id in idle_flush_tasks:
             await self._cancel_idle_flush_task(chat_id)
@@ -3538,8 +3712,14 @@ class ChatPlus(Star):
                 logger.info("⏹️ [主动对话] 后台任务已停止，状态已保存")
             except Exception as e:
                 logger.error(f"[主动对话] 停止后台任务失败: {e}", exc_info=True)
-        if hasattr(self, "session"):
-            await self.session.close()
+
+        # ========== 停止注意力后台衰减任务 ==========
+        try:
+            await AttentionManager.stop_background_decay()
+        except Exception as e:
+            logger.error(
+                f"[注意力机制-后台衰减] 停止失败: {e}", exc_info=True
+            )
 
         # 🌐 停止 Web 配置面板
         if hasattr(self, "_web_server") and self._web_server:
@@ -3547,81 +3727,6 @@ class ChatPlus(Star):
                 await self._web_server.stop()
             except Exception as e:
                 logger.error(f"🌐 Web 配置面板停止失败: {e}", exc_info=True)
-
-    @filter.on_platform_loaded()
-    async def on_platform_loaded(self):
-        restart_umo = self.config.get("restart_umo")
-        platform_id = self.config.get("platform_id")
-        restart_start_ts = self.config.get("restart_start_ts")
-        if not restart_umo or not platform_id or not restart_start_ts:
-            return
-
-        platform = self.context.get_platform_inst(platform_id)
-        if not isinstance(platform, AiocqhttpAdapter):
-            logger.warning("未找到 aiocqhttp 平台实例，跳过重启提示")
-            # 发送错误提示给用户
-            try:
-                await self.context.send_message(
-                    session=restart_umo,
-                    message_chain=MessageChain(
-                        [
-                            Plain(
-                                "⚠️ 重启完成提示发送失败：当前平台不支持重启提示功能（仅支持aiocqhttp平台）"
-                            )
-                        ]
-                    ),
-                )
-            except Exception as e:
-                logger.error(f"发送重启失败提示时出错: {e}")
-            # 清理配置
-            self.config["restart_umo"] = ""
-            self.config["restart_start_ts"] = 0
-            self.config.save_config()
-            return
-        client = platform.get_client()
-        if not client:
-            logger.warning("未找到 CQHttp 实例，跳过重启提示")
-            # 发送错误提示给用户
-            try:
-                await self.context.send_message(
-                    session=restart_umo,
-                    message_chain=MessageChain(
-                        [Plain("⚠️ 重启完成提示发送失败：未找到CQHttp客户端实例")]
-                    ),
-                )
-            except Exception as e:
-                logger.error(f"发送重启失败提示时出错: {e}")
-            # 清理配置
-            self.config["restart_umo"] = ""
-            self.config["restart_start_ts"] = 0
-            self.config.save_config()
-            return
-
-        ws_connected = asyncio.Event()
-
-        @client.on_websocket_connection
-        def _(_):
-            ws_connected.set()
-
-        try:
-            await asyncio.wait_for(ws_connected.wait(), timeout=10)
-        except asyncio.TimeoutError:
-            logger.warning(
-                "等待 aiocqhttp WebSocket 连接超时，可能未能发送重启完成提示。"
-            )
-
-        elapsed = time.time() - float(restart_start_ts)
-
-        await self.context.send_message(
-            session=restart_umo,
-            message_chain=MessageChain(
-                [Plain(f"AstrBot重启完成（耗时{elapsed:.2f}秒）")]
-            ),
-        )
-
-        self.config["restart_umo"] = ""
-        self.config["restart_start_ts"] = 0
-        self.config.save_config()
 
     async def _cancel_idle_flush_task(self, chat_id: str):
         """取消指定会话的冷群缓存自动转正任务。"""
@@ -3646,7 +3751,8 @@ class ChatPlus(Star):
     ):
         """收到新消息后重置冷群缓存自动转正计时器。"""
         if (
-            not self.enable_idle_cache_flush
+            self._retired
+            or not self.enable_idle_cache_flush
             or self.idle_cache_flush_delay_seconds <= 0
             or not chat_id
             or is_private
@@ -3712,8 +3818,22 @@ class ChatPlus(Star):
 
         max_wait_loops = self.concurrent_wait_max_loops
         wait_interval = self.concurrent_wait_interval
+        flush_processing_id = f"idle_flush_{chat_id}_{int(time.time() * 1000)}"
+        owner_registered = False
+
+        async def _has_smart_pending_for_chat() -> bool:
+            if self.concurrent_mode != "smart":
+                return False
+            try:
+                return await SmartConcurrentManager.has_pending(chat_id)
+            except Exception as _smart_pending_err:
+                logger.warning(
+                    f"[冷群转正] 检查 Smart 待处理消息失败（降级：按无待处理继续）: {_smart_pending_err}"
+                )
+                return False
 
         for _ in range(max_wait_loops):
+            smart_pending = await _has_smart_pending_for_chat()
             async with self.concurrent_lock:
                 proactive_processing = chat_id in self.proactive_processing_sessions
                 session_processing = any(
@@ -3723,7 +3843,8 @@ class ChatPlus(Star):
                 flow_owner_busy = chat_id in self._chat_flow_owners
 
             if (
-                not proactive_processing
+                not smart_pending
+                and not proactive_processing
                 and not session_processing
                 and not flow_owner_busy
             ):
@@ -3736,151 +3857,234 @@ class ChatPlus(Star):
             )
             return
 
-        if not self.cache_manager.has_cache(chat_id):
-            return
-
-        cached_messages_to_convert = self.cache_manager.prepare_cache_for_save(
-            chat_id=chat_id,
-            current_msg_id=None,
-            current_msg_timestamp=None,
-            processing_msg_ids=set(),
-            proactive_processing=False,
-        )
-
-        # 同时获取窗口缓冲消息，冷群转正一并处理，防止窗口消息因等不到
-        # Phase-2 而被 TTL 清理后永久丢失
-        window_buffered_to_convert: list = []
-        wb_saved_msg_ids: set = set()
-        try:
-            window_buffered_to_convert = (
-                self.cache_manager.prepare_window_buffered_for_save(
-                    chat_id=chat_id,
-                    processing_msg_ids=set(),
-                )
-            )
-            if window_buffered_to_convert:
-                for _wb_item in window_buffered_to_convert:
-                    _wb_msg_id = (
-                        _wb_item.get("message_id")
-                        if isinstance(_wb_item, dict)
-                        else None
-                    )
-                    if _wb_msg_id:
-                        wb_saved_msg_ids.add(_wb_msg_id)
-        except Exception as _wb_prepare_err:
+        if await _has_smart_pending_for_chat():
             logger.warning(
-                f"[冷群转正] 获取窗口缓冲消息失败（降级：仅转正普通缓存）: {_wb_prepare_err}"
+                f"[冷群转正] 会话 {chat_id} 出现新的 Smart 待处理消息，跳过本次自动转正"
             )
-            window_buffered_to_convert = []
-
-        # 合并普通缓存与窗口缓冲消息，按消息时间戳升序排列
-        # 只保留用户消息，过滤掉虚拟助手标记等非用户条目
-        all_messages_to_convert = [
-            m
-            for m in (cached_messages_to_convert + window_buffered_to_convert)
-            if isinstance(m, dict) and m.get("role") == "user"
-        ]
-        if not all_messages_to_convert:
-            return
-        all_messages_to_convert.sort(
-            key=lambda m: (
-                m.get("message_timestamp") or m.get("timestamp", 0)
-                if isinstance(m, dict)
-                else 0
-            )
-        )
-
-        success = await ContextManager.flush_cached_messages_by_params(
-            platform_name=meta["platform_name"],
-            is_private=meta["is_private"],
-            chat_id=meta["chat_id"],
-            unified_msg_origin=meta["unified_msg_origin"],
-            cached_messages=all_messages_to_convert,
-            context=self.context,
-            self_id=meta.get("self_id"),
-            platform_id=meta.get("platform_id"),
-        )
-        if not success:
-            logger.warning(f"[冷群转正] 会话 {chat_id} 自动转正保存失败")
             return
 
-        self.cache_manager.clear_saved_cache(
-            chat_id=chat_id,
-            current_msg_id=None,
-            current_msg_timestamp=None,
-            processing_msg_ids=set(),
-            proactive_processing=False,
-        )
-
-        # 精确清除已保存的窗口缓冲消息（仅清除实际参与了本次转正的消息）
-        if wb_saved_msg_ids:
-            try:
-                self.cache_manager.clear_window_buffered_cache(
-                    chat_id, saved_msg_ids=wb_saved_msg_ids
-                )
-            except Exception as _wb_clear_err:
+        async with self.concurrent_lock:
+            proactive_processing = chat_id in self.proactive_processing_sessions
+            session_processing = any(
+                processing_chat_id == chat_id
+                for processing_chat_id in self.processing_sessions.values()
+            )
+            flow_owner_busy = chat_id in self._chat_flow_owners
+            if proactive_processing or session_processing or flow_owner_busy:
                 logger.warning(
-                    f"[冷群转正] 清理窗口缓冲缓存失败（不影响保存结果）: {_wb_clear_err}"
+                    f"[冷群转正] 会话 {chat_id} 在最终占用检查时变为忙碌，跳过本次自动转正"
+                )
+                return
+
+            self._chat_flow_owners[chat_id] = {
+                "owner": "idle_flush",
+                "processing_id": flush_processing_id,
+                "started_at": time.time(),
+            }
+            owner_registered = True
+            if self.debug_mode:
+                logger.info(
+                    f"🔒 [冷群转正] 已注册会话 {chat_id} 的 flow owner=idle_flush"
                 )
 
-        self._idle_flush_meta.pop(chat_id, None)
-
-        _regular_user_cnt = sum(
-            1
-            for m in cached_messages_to_convert
-            if isinstance(m, dict) and (m.get("role") or "user") == "user"
-        )
-        _wb_user_cnt = sum(
-            1
-            for m in window_buffered_to_convert
-            if isinstance(m, dict) and (m.get("role") or "user") == "user"
-        )
-        _detail_parts = [f"{len(all_messages_to_convert)} 条"]
-        if _regular_user_cnt and _wb_user_cnt:
-            _detail_parts.append(
-                f"普通{_regular_user_cnt}条 + 窗口缓冲{_wb_user_cnt}条"
-            )
-        elif _wb_user_cnt:
-            _detail_parts.append(f"窗口缓冲{_wb_user_cnt}条")
-        logger.info(
-            f"✅ [冷群转正] 会话 {chat_id} 已自动转正 {'（'.join(_detail_parts)}）"
-        )
-
-    async def _get_auth_token(self):
-        """获取认证 token。
-
-        策略（按优先级）：
-        1. 主路径：通过 jwt_secret 直接签发 JWT（兼容 v3/v4）
-        2. 降级路径：通过 /api/auth/login 密码登录（仅旧版 v3 明文密码可用）
-        """
-        # 主路径：JWT 签发
         try:
-            token = self._generate_jwt_token()
-            logger.debug("通过 jwt_secret 生成认证 token 成功")
-            return token
-        except Exception as e:
-            logger.warning(f"通过 jwt_secret 生成 token 失败: {e}，降级尝试密码登录...")
+            if not self.cache_manager.has_cache(chat_id):
+                return
 
-        # 降级路径：密码登录（旧版 AstrBot v3）
-        login_url = f"http://{self.host}:{self.port}/api/auth/login"
-        login_data = {
-            "username": self.dbc["username"],
-            "password": self.dbc["password"],
-        }
-        async with self.session.post(login_url, json=login_data) as response:
-            if response.status == 200:
-                data = await response.json()
-                if data and data.get("status") == "ok" and "data" in data:
-                    token = data.get("data", {}).get("token")
-                    if token:
-                        return token
-                raise Exception(f"登录响应格式错误: {data}")
-            else:
-                text = await response.text()
-                raise Exception(f"登录失败，状态码: {response.status}, 响应: {text}")
+            cached_messages_to_convert = self.cache_manager.prepare_cache_for_save(
+                chat_id=chat_id,
+                current_msg_id=None,
+                current_msg_timestamp=None,
+                processing_msg_ids=set(),
+                proactive_processing=False,
+            )
+
+            # 同时获取窗口缓冲消息，冷群转正一并处理，防止窗口消息因等不到
+            # Phase-2 而被 TTL 清理后永久丢失
+            window_buffered_to_convert: list = []
+            wb_saved_msg_ids: set = set()
+            try:
+                window_buffered_to_convert = (
+                    self.cache_manager.prepare_window_buffered_for_save(
+                        chat_id=chat_id,
+                        processing_msg_ids=set(),
+                    )
+                )
+                if window_buffered_to_convert:
+                    for _wb_item in window_buffered_to_convert:
+                        _wb_msg_id = (
+                            _wb_item.get("message_id")
+                            if isinstance(_wb_item, dict)
+                            else None
+                        )
+                        if _wb_msg_id:
+                            wb_saved_msg_ids.add(_wb_msg_id)
+            except Exception as _wb_prepare_err:
+                logger.warning(
+                    f"[冷群转正] 获取窗口缓冲消息失败（降级：仅转正普通缓存）: {_wb_prepare_err}"
+                )
+                window_buffered_to_convert = []
+
+            # 合并普通缓存与窗口缓冲消息，按消息时间戳升序排列
+            # 只保留用户消息，过滤掉虚拟助手标记等非用户条目
+            all_messages_to_convert = [
+                m
+                for m in (cached_messages_to_convert + window_buffered_to_convert)
+                if isinstance(m, dict) and m.get("role") == "user"
+            ]
+            if not all_messages_to_convert:
+                return
+            all_messages_to_convert.sort(
+                key=lambda m: (
+                    m.get("message_timestamp") or m.get("timestamp", 0)
+                    if isinstance(m, dict)
+                    else 0
+                )
+            )
+
+            success = await ContextManager.flush_cached_messages_by_params(
+                platform_name=meta["platform_name"],
+                is_private=meta["is_private"],
+                chat_id=meta["chat_id"],
+                unified_msg_origin=meta["unified_msg_origin"],
+                cached_messages=all_messages_to_convert,
+                context=self.context,
+                self_id=meta.get("self_id"),
+                platform_id=meta.get("platform_id"),
+            )
+            if not success:
+                logger.warning(f"[冷群转正] 会话 {chat_id} 自动转正保存失败")
+                return
+
+            self.cache_manager.clear_saved_cache(
+                chat_id=chat_id,
+                current_msg_id=None,
+                current_msg_timestamp=None,
+                processing_msg_ids=set(),
+                proactive_processing=False,
+                saved_messages=all_messages_to_convert,
+            )
+
+            # 精确清除已保存的窗口缓冲消息（仅清除实际参与了本次转正的消息）
+            if wb_saved_msg_ids:
+                try:
+                    self.cache_manager.clear_window_buffered_cache(
+                        chat_id, saved_msg_ids=wb_saved_msg_ids
+                    )
+                except Exception as _wb_clear_err:
+                    logger.warning(
+                        f"[冷群转正] 清理窗口缓冲缓存失败（不影响保存结果）: {_wb_clear_err}"
+                    )
+
+            self._idle_flush_meta.pop(chat_id, None)
+
+            _regular_user_cnt = sum(
+                1
+                for m in cached_messages_to_convert
+                if isinstance(m, dict) and (m.get("role") or "user") == "user"
+            )
+            _wb_user_cnt = sum(
+                1
+                for m in window_buffered_to_convert
+                if isinstance(m, dict) and (m.get("role") or "user") == "user"
+            )
+            _detail_parts = [f"{len(all_messages_to_convert)} 条"]
+            if _regular_user_cnt and _wb_user_cnt:
+                _detail_parts.append(
+                    f"普通{_regular_user_cnt}条 + 窗口缓冲{_wb_user_cnt}条"
+                )
+            elif _wb_user_cnt:
+                _detail_parts.append(f"窗口缓冲{_wb_user_cnt}条")
+            logger.info(
+                f"✅ [冷群转正] 会话 {chat_id} 已自动转正 {'（'.join(_detail_parts)}）"
+            )
+        finally:
+            if owner_registered:
+                async with self.concurrent_lock:
+                    owner = self._chat_flow_owners.get(chat_id)
+                    if (
+                        owner
+                        and owner.get("owner") == "idle_flush"
+                        and owner.get("processing_id") == flush_processing_id
+                    ):
+                        self._chat_flow_owners.pop(chat_id, None)
+                        if self.debug_mode:
+                            logger.info(
+                                f"🔓 [冷群转正] 已释放会话 {chat_id} 的 flow owner=idle_flush"
+                            )
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=sys.maxsize)
+    async def neutralize_empty_self_at_for_chatplus(self, event: AstrMessageEvent, *_args, **_kwargs):
+        """
+        抢在平台内置空 @ 等待器之前处理中和纯 @AI 群消息。
+
+        AstrBot 内置 handle_empty_mention 会拦截 len(messages)==1 且唯一组件为
+        At(self) 的事件并启动 session waiter。ChatPlus 的 Smart 合并需要把这类
+        消息当作普通 @AI follower 吸收，所以这里临时追加一个合成 At(self)
+        组件让内置规则不命中；稍后的 restore handler 会把它移除。
+        """
+        try:
+            if not self.enable_group_chat or event.is_private_chat():
+                return
+            if not self._is_enabled(event):
+                return
+            if not hasattr(event, "message_obj") or not hasattr(
+                event.message_obj, "message"
+            ):
+                return
+
+            messages = event.message_obj.message
+            if len(messages) != 1:
+                return
+
+            first = messages[0]
+            if not (
+                isinstance(first, At)
+                and str(getattr(first, "qq", "")) == str(event.get_self_id())
+            ):
+                return
+
+            synthetic = At(qq=event.get_self_id(), name=event.get_self_id())
+            try:
+                setattr(synthetic, "_gcp_synthetic_empty_at_guard", True)
+            except Exception:
+                pass
+            messages.append(synthetic)
+            event.set_extra("_gcp_empty_self_at_neutralized", True)
+            if self.debug_mode:
+                logger.info(
+                    "[空@吸收] 已临时中和纯 @AI 消息，避免平台内置空 @ 等待器截获"
+                )
+        except Exception as e:
+            logger.warning(f"[空@吸收] 中和纯 @AI 消息失败，按平台默认流程继续: {e}")
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=sys.maxsize - 2)
+    async def restore_empty_self_at_for_chatplus(self, event: AstrMessageEvent, *_args, **_kwargs):
+        """平台内置空 @ handler 跳过后，恢复 ChatPlus 后续流程看到的原始消息链。"""
+        try:
+            if not event.get_extra("_gcp_empty_self_at_neutralized", False):
+                return
+            if not hasattr(event, "message_obj") or not hasattr(
+                event.message_obj, "message"
+            ):
+                return
+
+            messages = event.message_obj.message
+            for idx in range(len(messages) - 1, -1, -1):
+                comp = messages[idx]
+                if getattr(comp, "_gcp_synthetic_empty_at_guard", False):
+                    messages.pop(idx)
+                    break
+
+            event.set_extra("_gcp_empty_self_at_neutralized", False)
+            event.set_extra("_gcp_empty_self_at_absorbed_by_chatplus", True)
+            if self.debug_mode:
+                logger.info("[空@吸收] 已恢复纯 @AI 原始消息链，交给 ChatPlus 主流程处理")
+        except Exception as e:
+            logger.warning(f"[空@吸收] 恢复纯 @AI 消息链失败，继续后续流程: {e}")
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=sys.maxsize - 1)
-    async def command_filter_handler(self, event: AstrMessageEvent):
+    async def command_filter_handler(self, event: AstrMessageEvent, *_args, **_kwargs):
         """
         指令过滤处理器（高优先级）
 
@@ -3952,8 +4156,8 @@ class ChatPlus(Star):
             # 出错时直接返回，不影响其他handler的执行
             return
 
-    @event_message_type(EventMessageType.PRIVATE_MESSAGE, priority=-1)
-    async def on_private_message(self, event: AstrMessageEvent):
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=-1)
+    async def on_private_message(self, event: AstrMessageEvent, *_args, **_kwargs):
         """
         🆕 私信消息事件监听
 
@@ -4056,8 +4260,8 @@ class ChatPlus(Star):
         except Exception as e:
             logger.error(f"处理私信消息时发生错误: {e}", exc_info=True)
 
-    @event_message_type(EventMessageType.GROUP_MESSAGE, priority=-1)
-    async def on_group_message(self, event: AstrMessageEvent):
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=-1)
+    async def on_group_message(self, event: AstrMessageEvent, *_args, **_kwargs):
         """
         群消息事件监听
 
@@ -4074,7 +4278,8 @@ class ChatPlus(Star):
         _cleanup_message_id = None
         try:
             # 🔘 检查群聊功能总开关
-            if not self.enable_group_chat or event.is_private_chat():
+            # 名单过滤必须早于空消息、去重、转发展开和任何事件修改。
+            if not self._is_enabled(event):
                 return
 
             # 🔘 直接打掉平台产生的真空消息（消息链为空，无任何内容）
@@ -4089,7 +4294,7 @@ class ChatPlus(Star):
                     _msg_components = event.message_obj.message
             except Exception:
                 pass
-            if (not _raw_msg_str or not _raw_msg_str.strip()) and not _msg_components:
+            if (_raw_msg_str is None or _raw_msg_str == "") and not _msg_components:
                 logger.info(
                     f"🚫 [空消息过滤] 检测到平台产生的真空消息（发送者: {event.get_sender_name()}），"
                     f"已直接丢弃，不进入任何后续流程"
@@ -4102,7 +4307,8 @@ class ChatPlus(Star):
             msg_id = self._get_processing_id(event)
             source_event_id = self._build_source_event_id(event)
             self._ensure_arrival_metadata(event)
-            _cleanup_message_id = msg_id  # 保存用于 finally 清理
+
+            self._record_chat_platform_meta(event)
 
             # 🔧 消息去重：检查是否已经在处理相同的消息
             # 防止平台重复推送同一条消息（网络重连、WebSocket断线等）导致重复AI回复
@@ -4114,7 +4320,8 @@ class ChatPlus(Star):
                     for k, v in self._seen_message_ids.items()
                     if current_time - v < 60
                 }
-            if source_event_id in self._seen_message_ids:
+            first_seen = self._seen_message_ids.get(source_event_id)
+            if first_seen is not None and current_time - first_seen < 60:
                 if self.debug_mode:
                     logger.info(
                         f"[消息去重] 检测到重复消息 {source_event_id[:30]}...，跳过处理"
@@ -4125,6 +4332,9 @@ class ChatPlus(Star):
                 event.call_llm = True
                 return
             self._seen_message_ids[source_event_id] = current_time
+            _cleanup_message_id = msg_id
+            _arrival_chat_id = state_id(event)
+            self._reply_order.arrive(_arrival_chat_id, msg_id)
 
             if msg_id in self.command_messages:
                 # 这条消息已被识别为指令，跳过处理
@@ -4132,10 +4342,33 @@ class ChatPlus(Star):
                     logger.info("消息已被标记为指令，跳过处理")
                 return
 
+            if (
+                self.concurrent_mode == "smart"
+                and self._is_enabled(event)
+                and not MessageProcessor.is_message_from_bot(event)
+            ):
+                try:
+                    arrival_seq, arrival_monotonic = self._ensure_arrival_metadata(event)
+                    await SmartConcurrentManager.register_arrival(
+                        chat_id=state_id(event),
+                        processing_id=msg_id,
+                        source_event_id=source_event_id,
+                        arrival_seq=arrival_seq,
+                        arrival_monotonic=arrival_monotonic,
+                    )
+                    if self.debug_mode:
+                        logger.info(
+                            f"🔀 [Smart并发] 已在群聊入口提前注册到达顺序: {msg_id[:20]}..."
+                        )
+                except Exception as smart_early_err:
+                    logger.warning(
+                        f"[Smart并发] 群聊入口提前注册失败，降级为主流程注册: {smart_early_err}"
+                    )
+
             if self.enable_idle_cache_flush and self.idle_cache_flush_delay_seconds > 0:
                 if self._is_enabled(event):
                     self._reset_idle_flush_timer(
-                        chat_id=event.get_group_id(),
+                        chat_id=state_id(event),
                         unified_msg_origin=event.unified_msg_origin,
                         platform_name=event.get_platform_name(),
                         is_private=event.is_private_chat(),
@@ -4151,7 +4384,7 @@ class ChatPlus(Star):
                 # 其他插件已处理此消息，跳过AI回复，但仍然缓存消息内容保留上下文
                 try:
                     if self._is_enabled(event):
-                        chat_id = event.get_group_id()
+                        chat_id = state_id(event)
                         message_text = (
                             MessageCleaner.extract_raw_message_from_event(
                                 event, self_id=str(event.get_self_id())
@@ -4159,7 +4392,7 @@ class ChatPlus(Star):
                             or event.get_message_str()
                             or ""
                         )
-                        if message_text.strip():
+                        if message_text != "":
                             try:
                                 mention_info = await self._check_mention_others(event)
                             except Exception:
@@ -4169,12 +4402,10 @@ class ChatPlus(Star):
                                 "content": message_text,
                                 "timestamp": current_time,
                                 "message_id": msg_id,
+                                **ContextManager.cache_ids(event),
                                 "sender_id": event.get_sender_id(),
                                 "sender_name": event.get_sender_name(),
-                                "message_timestamp": event.message_obj.timestamp
-                                if hasattr(event, "message_obj")
-                                and hasattr(event.message_obj, "timestamp")
-                                else None,
+                                "message_timestamp": ContextManager._get_event_message_timestamp(event),
                                 "mention_info": mention_info,
                                 "is_at_message": False,
                                 "has_trigger_keyword": False,
@@ -4183,6 +4414,9 @@ class ChatPlus(Star):
                                 "image_urls": [],
                                 "is_at_all_message": False,
                                 "is_empty_at": False,
+                                "group_id": str(event.get_group_id() or ""),
+                                "group_name": "",
+                                "group_role": "",
                             }
                             self.cache_manager.add_to_cache(
                                 chat_id,
@@ -4261,6 +4495,12 @@ class ChatPlus(Star):
                 # 不阻止消息传播，其他插件仍可处理此消息
                 if self.debug_mode:
                     logger.info("[@全体成员检测] 消息包含@全体成员，本插件跳过处理")
+                if getattr(event, "is_at_or_wake_command", False):
+                    event.call_llm = True
+                    if self.debug_mode:
+                        logger.info(
+                            "[@全体成员检测] 已设置call_llm标记，防止平台默认LLM兜底处理"
+                        )
                 return
 
             try:
@@ -4307,65 +4547,66 @@ class ChatPlus(Star):
             # 或 _generate_and_send_reply 未 yield 就提前返回，或管线中途异常），
             # 此处作为最终保障进行清理，防止后续消息卡在并发等待循环中
             if _cleanup_message_id:
+                # 请求被撤销或平台中途停止时也要还原事件，不影响后续处理器。
+                if event.get_extra("_gcp_active_reply", False):
+                    event.set_extra("_gcp_active_reply", None)
+                if event.get_extra(PLUGIN_REQUEST_MARKER, False):
+                    event.set_extra(PLUGIN_REQUEST_MARKER, None)
+                self._restore_event_streaming(event)
+                # 装饰、投递和历史提交均已结束，取消、提前退出也必须释放本轮。
+                self._reply_order.leave(_arrival_chat_id, _cleanup_message_id)
+                self._agent_done_flags.discard(_cleanup_message_id)
+                self._pending_bot_replies.pop(_cleanup_message_id, None)
+                delivery = self._deliveries.pop(_cleanup_message_id, None)
+                if delivery:
+                    delivery.close(event)
+                getattr(self, "_ai_error_message_ids", set()).discard(_cleanup_message_id)
                 async with self.concurrent_lock:
                     self.processing_sessions.pop(_cleanup_message_id, None)
+                    self._normal_flow_intent_sessions.pop(_cleanup_message_id, None)
                 self._message_cache_snapshots.pop(_cleanup_message_id, None)
                 self._duplicate_blocked_messages.pop(_cleanup_message_id, None)
                 self._smart_batch_snapshots.pop(_cleanup_message_id, None)
+                if self.concurrent_mode == "smart":
+                    try:
+                        await SmartConcurrentManager.remove_self(
+                            state_id(event), _cleanup_message_id
+                        )
+                    except Exception as smart_cleanup_err:
+                        logger.warning(
+                            f"[Smart并发] 群聊入口清理提前注册状态失败: {smart_cleanup_err}"
+                        )
 
-    async def restart_core(self):
-        """
-        发送重启请求,重启AstrBot,并记录重启信息。
+    async def reload_chat_plus(self):
+        """通过平台插件管理器重载自身，始终限制在当前插件。"""
+        reload_star = getattr(self.context, "reload_star", None)
+        if not callable(reload_star):
+            # 旧平台没有公开的 Context.reload_star，仍只调用同一平台管理器。
+            manager = getattr(self.context, "_star_manager", None)
+            reload_star = getattr(manager, "reload", None)
+        if not callable(reload_star):
+            raise RuntimeError("当前平台不支持插件重载，请在 AstrBot 管理端重载 Chat Plus")
+        ok, _ = await reload_star("astrbot_plugin_group_chat_plus")
+        if not ok:
+            raise RuntimeError("Chat Plus 重载失败，请查看 AstrBot 插件管理日志")
 
-        桌面端兼容说明：
-        - 标准版：POST /api/stat/restart-core → os.execv() 替换进程，直接生效
-        - 桌面端（Windows + Packaged）：Tauri 跳过 HTTP 优雅重启，直接 force-kill + relaunch 子进程。
-          如果插件通过 HTTP API 触发重启，AstrBot 内部的 os.execv() 在 Windows 上实际是
-          「新建进程 + 退出当前进程」，导致 Tauri 丢失对子进程的跟踪，可能误判为后端崩溃。
-        - 因此桌面端环境下，重启请求发出后会记录额外警告，提示用户如遇异常需手动通过
-          桌面端界面重启。
-        """
-        try:
-            if self.is_desktop_mode:
-                logger.warning(
-                    "🖥️ [桌面端] 即将发送重启请求。桌面端的进程由 Tauri 托管，"
-                    "通过 HTTP API 触发的重启可能导致 Tauri 丢失对后端进程的跟踪。"
-                    "如重启后出现异常，请通过桌面端托盘菜单手动重启后端。"
-                )
-            token = await self._get_auth_token()
-            headers = {"Authorization": f"Bearer {token}"}
-            async with self.session.post(self.restart_url, headers=headers) as response:
-                if response.status == 200:
-                    logger.info("系统重启请求已发送")
-                else:
-                    logger.error(f"重启请求失败，状态码: {response.status}")
-                    raise RuntimeError(f"重启请求失败，状态码: {response.status}")
-        except Exception as e:
-            logger.error(f"发送重启请求时出错: {e}")
-            raise e
+    @staticmethod
+    def _restore_event_streaming(event):
+        streaming = event.get_extra("_gcp_restore_streaming")
+        if streaming:
+            event.set_extra("enable_streaming", streaming[0])
+            event.set_extra("_gcp_restore_streaming", None)
 
-    def _generate_jwt_token(self, dbc_override: dict | None = None) -> str:
-        """使用 dashboard 的 jwt_secret 直接签发 JWT，跳过密码登录。
-
-        兼容 AstrBot v3 和 v4。逻辑与 AuthRoute.generate_jwt() 一致。
-        参数 dbc_override 用于延迟任务场景（插件可能已部分卸载）。
-        """
-        import jwt as _jwt
-
-        dbc = dbc_override if dbc_override is not None else self.dbc
-        jwt_secret = dbc.get("jwt_secret", "")
-        if not jwt_secret:
-            raise ValueError("jwt_secret 不在 dashboard 配置中")
-
-        payload = {
-            "username": dbc.get("username", "astrbot"),
-            "exp": datetime.now(timezone.utc) + timedelta(days=7),
-        }
-        return _jwt.encode(payload, jwt_secret, algorithm="HS256")
+    @staticmethod
+    def _can_maintain(event: AstrMessageEvent, allowed_ids) -> bool:
+        """破坏性维护命令的空白名单只允许 AstrBot 管理员。"""
+        if not allowed_ids:
+            return event.is_admin()
+        return str(event.get_sender_id()) in {str(value).strip() for value in allowed_ids}
 
     @filter.command("gcp_reset")
     async def gcp_reset(self, event: AstrMessageEvent):
-        """全局重置插件：清空所有会话的插件缓存与数据文件，设置历史截止点（忽略重置前的平台聊天记录），然后重启 AstrBot。不会删除平台官方的对话历史。"""
+        """全局重置插件：清空所有会话的插件缓存与数据文件，设置历史截止点（忽略重置前的平台聊天记录），然后重载本插件。不会删除平台官方的对话历史。"""
         try:
             # 群聊处理开关未启用则直接忽略
             if not self.enable_group_chat:
@@ -4390,9 +4631,8 @@ class ChatPlus(Star):
                 return
             # 白名单：为空=允许所有用户；否则仅允许列表内用户
             whitelist = self.plugin_gcp_reset_allowed_user_ids
-            allow_all = not whitelist or len(whitelist) == 0
             sender_id = str(event.get_sender_id())
-            allowed = allow_all or (str(sender_id) in {str(x) for x in whitelist})
+            allowed = self._can_maintain(event, whitelist)
             if not allowed:
                 # 不在白名单：按"已处理"返回，防止本条消息继续触发本插件的其他逻辑
                 logger.info(
@@ -4405,9 +4645,7 @@ class ChatPlus(Star):
                 await self._reset_plugin_data_and_reload()
                 # 成功提示
                 try:
-                    platform_name = event.get_platform_name()
-                    chat_id = event.get_group_id()
-                    session_str = f"{platform_name}:GroupMessage:{chat_id}"
+                    session_str = str(event.unified_msg_origin)
                     notice = (
                         "【Group Chat Plus】插件全局重置：成功\n"
                         "\n"
@@ -4417,36 +4655,21 @@ class ChatPlus(Star):
                         "3. 设置历史截止点（插件将忽略重置前的平台聊天记录，避免旧消息被重新读入AI上下文）\n"
                         "\n"
                         "注意：本操作不会删除平台官方的对话历史和聊天记录，如需清除请使用平台的 /reset 指令。\n"
-                        "即将重启 AstrBot..."
+                        "即将重载 Chat Plus..."
                     )
-                    if self.is_desktop_mode:
-                        notice += (
-                            "\n\n⚠️ 桌面端提示：重启由 Tauri 托管进程管理，如重启后无响应，"
-                            "请通过桌面端托盘菜单手动重启后端。"
-                        )
-                    yield event.plain_result(f"{notice}")
+                    yield event.plain_result(notice)
                     logger.info(f"{session_str}: {notice}")
-
-                    self.config["platform_id"] = event.get_platform_id()
-                    self.config["restart_umo"] = event.unified_msg_origin
-                    self.config["restart_start_ts"] = time.time()
-                    self.config.save_config()
-                    logger.info(
-                        "重启：已记录 platform_id、restart_umo 与 restart_start_ts，准备重启"
-                    )
                     try:
-                        await self.restart_core()
-                    except Exception as e:
-                        yield event.plain_result(f"重启失败：{e}")
-                        logger.error(f"重启失败：{e}")
+                        await self.reload_chat_plus()
+                    except Exception as exc:
+                        yield event.plain_result("插件重载失败，请在 AstrBot 管理端检查。")
+                        logger.error(f"Chat Plus 重载失败（{type(exc).__name__}）")
                 except Exception:
                     pass
             except Exception:
                 # 失败提示
                 try:
-                    platform_name = event.get_platform_name()
-                    chat_id = event.get_group_id()
-                    session_str = f"{platform_name}:GroupMessage:{chat_id}"
+                    session_str = str(event.unified_msg_origin)
                     notice = (
                         "【Group Chat Plus】插件全局重置：失败\n"
                         "执行重置时发生内部错误，请查看日志。"
@@ -4461,7 +4684,7 @@ class ChatPlus(Star):
 
     @filter.command("gcp_reset_here")
     async def gcp_reset_here(self, event: AstrMessageEvent):
-        """重置当前会话：清空本会话的插件缓存与上下文文件，设置历史截止点（忽略重置前的平台聊天记录），然后重启 AstrBot。不影响其他会话，不会删除平台官方的对话历史。"""
+        """重置当前会话：清空本会话的插件缓存与上下文文件，设置历史截止点（忽略重置前的平台聊天记录），然后重载本插件。不影响其他会话，不会删除平台官方的对话历史。"""
         try:
             # 群聊处理开关未启用则直接忽略
             if not self.enable_group_chat:
@@ -4487,9 +4710,8 @@ class ChatPlus(Star):
                 return
             # 白名单判定：空列表=允许所有用户；否则仅允许列表内用户
             whitelist = self.plugin_gcp_reset_here_allowed_user_ids
-            allow_all = not whitelist or len(whitelist) == 0
             sender_id = str(event.get_sender_id())
-            allowed = allow_all or (str(sender_id) in {str(x) for x in whitelist})
+            allowed = self._can_maintain(event, whitelist)
             # 若不被允许，按"已处理"返回，阻止该消息继续触发本插件其它逻辑
             if not allowed:
                 logger.info(
@@ -4502,9 +4724,7 @@ class ChatPlus(Star):
                 await self._reset_session_data(event)
                 # 成功提示
                 try:
-                    platform_name = event.get_platform_name()
-                    chat_id = event.get_group_id()
-                    session_str = f"{platform_name}:GroupMessage:{chat_id}"
+                    session_str = str(event.unified_msg_origin)
                     notice = (
                         "【Group Chat Plus】当前会话重置：成功\n"
                         "\n"
@@ -4514,36 +4734,21 @@ class ChatPlus(Star):
                         "3. 设置历史截止点（插件将忽略重置前的平台聊天记录，避免旧消息被重新读入AI上下文）\n"
                         "\n"
                         "注意：本操作不会删除平台官方的对话历史和聊天记录，如需清除请使用平台的 /reset 指令。\n"
-                        "即将重启 AstrBot..."
+                        "即将重载 Chat Plus..."
                     )
-                    if self.is_desktop_mode:
-                        notice += (
-                            "\n\n⚠️ 桌面端提示：重启由 Tauri 托管进程管理，如重启后无响应，"
-                            "请通过桌面端托盘菜单手动重启后端。"
-                        )
-                    yield event.plain_result(f"{notice}")
+                    yield event.plain_result(notice)
                     logger.info(f"{session_str}: {notice}")
-
-                    self.config["platform_id"] = event.get_platform_id()
-                    self.config["restart_umo"] = event.unified_msg_origin
-                    self.config["restart_start_ts"] = time.time()
-                    self.config.save_config()
-                    logger.info(
-                        "重启：已记录 platform_id、restart_umo 与 restart_start_ts，准备重启"
-                    )
                     try:
-                        await self.restart_core()
-                    except Exception as e:
-                        yield event.plain_result(f"重启失败：{e}")
-                        logger.error(f"重启失败：{e}")
+                        await self.reload_chat_plus()
+                    except Exception as exc:
+                        yield event.plain_result("插件重载失败，请在 AstrBot 管理端检查。")
+                        logger.error(f"Chat Plus 重载失败（{type(exc).__name__}）")
                 except Exception:
                     pass
             except Exception:
                 # 失败提示
                 try:
-                    platform_name = event.get_platform_name()
-                    chat_id = event.get_group_id()
-                    session_str = f"{platform_name}:GroupMessage:{chat_id}"
+                    session_str = str(event.unified_msg_origin)
                     notice = (
                         "【Group Chat Plus】当前会话重置：失败\n"
                         "执行重置时发生内部错误，请查看日志。"
@@ -4560,18 +4765,18 @@ class ChatPlus(Star):
     @filter.command("gcp_clear_image_cache")
     async def gcp_clear_image_cache(self, event: AstrMessageEvent):
         """
-        清除本地图片描述缓存并重启AstrBot。
+        清除本地图片描述缓存并重载本插件。
 
         触发条件（群聊和私信分别检查）：
-        - 群聊来源：群聊功能已启用 + 该群已启用 + 群聊白名单检查通过
+        - 群聊来源：群聊功能已启用 + 该群已启用 + 群聊生效名单检查通过
         - 私信来源：私信功能已启用 + 私信名单检查通过（支持黑名单/白名单模式）
 
         名单逻辑说明：
-        - 群聊：使用 gcp_clear_image_cache_allowed_user_ids（白名单模式，留空=允许所有人）
+        - 群聊：使用 gcp_clear_image_cache_allowed_user_ids（白名单模式，留空仅限 AstrBot 管理员）
         - 私信：使用 private_gcp_clear_image_cache_filter_mode + private_gcp_clear_image_cache_filter_list
           · blacklist 模式：名单内用户不能使用，其他人可以
           · whitelist 模式：仅名单内用户能使用
-          · 名单留空=不过滤，允许所有人使用
+          · 名单留空仅限 AstrBot 管理员使用
         """
         try:
             is_private = event.is_private_chat()
@@ -4610,6 +4815,8 @@ class ChatPlus(Star):
                 filter_list = self.private_gcp_clear_image_cache_filter_list
                 filter_mode = self.private_gcp_clear_image_cache_filter_mode
 
+                if not filter_list and not event.is_admin():
+                    return
                 if filter_list and len(filter_list) > 0:
                     # 名单不为空，按模式检查
                     id_set = {str(x) for x in filter_list}
@@ -4635,8 +4842,7 @@ class ChatPlus(Star):
             else:
                 # --- 群聊白名单检查（原有逻辑不变） ---
                 whitelist = self.gcp_clear_image_cache_allowed_user_ids
-                allow_all = not whitelist or len(whitelist) == 0
-                allowed = allow_all or (sender_id in {str(x) for x in whitelist})
+                allowed = self._can_maintain(event, whitelist)
                 if not allowed:
                     logger.info(
                         "【图片缓存清除·群聊】用户 %s 未在白名单中，指令被忽略",
@@ -4651,38 +4857,18 @@ class ChatPlus(Star):
                 success = self.image_description_cache.clear()
 
                 if success:
-                    platform_name = event.get_platform_name()
-                    if is_private:
-                        chat_id = event.get_sender_id()
-                        session_str = f"{platform_name}:PrivateMessage:{chat_id}"
-                    else:
-                        chat_id = event.get_group_id()
-                        session_str = f"{platform_name}:GroupMessage:{chat_id}"
+                    session_str = str(event.unified_msg_origin)
                     notice = (
                         f"【Group Chat Plus】图片描述缓存清除结果：成功\n"
-                        f"已清除 {stats_before['entry_count']} 条缓存记录（来源：{source_label}），即将重启AstrBot。"
+                        f"已清除 {stats_before['entry_count']} 条缓存记录（来源：{source_label}），即将重载 Chat Plus。"
                     )
-                    if self.is_desktop_mode:
-                        notice += (
-                            "\n\n⚠️ 桌面端提示：重启由 Tauri 托管进程管理，如重启后无响应，"
-                            "请通过桌面端托盘菜单手动重启后端。"
-                        )
                     yield event.plain_result(notice)
                     logger.info(f"{session_str}: {notice}")
-
-                    # 记录重启信息并重启
-                    self.config["platform_id"] = event.get_platform_id()
-                    self.config["restart_umo"] = event.unified_msg_origin
-                    self.config["restart_start_ts"] = time.time()
-                    self.config.save_config()
-                    logger.info(
-                        "重启：图片缓存清除后准备重启（来源：%s）", source_label
-                    )
                     try:
-                        await self.restart_core()
-                    except Exception as e:
-                        yield event.plain_result(f"重启失败：{e}")
-                        logger.error(f"重启失败：{e}")
+                        await self.reload_chat_plus()
+                    except Exception as exc:
+                        yield event.plain_result("插件重载失败，请在 AstrBot 管理端检查。")
+                        logger.error(f"Chat Plus 重载失败（{type(exc).__name__}）")
                 else:
                     yield event.plain_result(
                         "【Group Chat Plus】图片描述缓存清除结果：失败\n"
@@ -4699,21 +4885,54 @@ class ChatPlus(Star):
         except Exception:
             return
 
-    async def _reset_session_data(self, event: AstrMessageEvent) -> None:
+    async def _reset_session_data(self, event: AstrMessageEvent = None,
+                                   platform_name: str = None,
+                                   is_private: bool = None,
+                                   chat_id: str = None) -> None:
         """
         清理"当前会话"的本插件缓存与派生状态，不触碰 AstrBot 官方对话历史。
+
+        可通过两种方式调用：
+        1. 传入 event 对象（命令行触发），自动提取 platform_name / is_private / chat_id
+        2. 直接传入 platform_name / is_private / chat_id（Web 端触发）
 
         主要包含：
         - 清空与该会话相关的内存缓存（待转存消息、处理中标记、去重缓存、戳一戳追踪等）
         - 重置该会话的概率/注意力/情绪等增强模块状态
         - 删除该会话在本插件数据目录中的持久化上下文文件
+        - 设置历史截止时间戳（同时过滤本会话的对话、群历史和本地回退）
         - 持久化保存必要的状态变更
         """
         try:
             # 获取定位当前会话所需的关键维度
-            platform_name = event.get_platform_name()
-            is_private = event.is_private_chat()
-            chat_id = event.get_group_id() if not is_private else event.get_sender_id()
+            if event is not None:
+                platform_name = event.get_platform_name()
+                is_private = event.is_private_chat()
+                chat_id = state_id(event)
+            elif platform_name is None or chat_id is None or is_private is None:
+                logger.error(
+                    "【会话重置】缺少必要参数：platform_name=%s, is_private=%s, chat_id=%s",
+                    platform_name, is_private, chat_id,
+                )
+                return
+
+            safe_platform_name = self._normalize_reset_path_segment(platform_name)
+            safe_chat_id = self._normalize_reset_path_segment(chat_id)
+            if safe_platform_name is None or safe_chat_id is None:
+                logger.warning(
+                    "【会话重置】拒绝不安全的会话定位参数: platform=%r, chat_id=%r",
+                    platform_name,
+                    chat_id,
+                )
+                return
+            if not isinstance(is_private, bool):
+                logger.warning(
+                    "【会话重置】拒绝不明确的会话类型参数: is_private=%r",
+                    is_private,
+                )
+                return
+            platform_name = safe_platform_name
+            chat_id = safe_chat_id
 
             logger.info(
                 "【会话重置】开始: platform=%s, 类型=%s, chat_id=%s",
@@ -4721,6 +4940,9 @@ class ChatPlus(Star):
                 "私聊" if is_private else "群聊",
                 chat_id,
             )
+
+            # 在清理缓存和文件前持久化截止点，失败时保留现状并通知调用方。
+            ContextManager.set_history_cutoff(chat_id)
 
             # —— 内存态缓存清理 ——
             try:
@@ -4925,31 +5147,46 @@ class ChatPlus(Star):
             # —— 持久化上下文清理 ——
             try:
                 # 删除该会话在本插件用于缓存的上下文文件（非官方历史）
-                file_path = ContextManager._get_storage_path(
+                safe_file_path = self._resolve_safe_session_history_path(
                     platform_name, is_private, chat_id
                 )
-                if file_path is None:
+                file_path = None
+                if safe_file_path is None:
                     logger.warning(
-                        "【会话重置】无法获取上下文文件路径（base_storage_path 未初始化），尝试手动构建路径"
+                        "【会话重置】上下文文件安全路径解析失败，跳过删除: platform=%s, chat_id=%s",
+                        platform_name,
+                        chat_id,
                     )
-                    # 🔧 修复：手动构建路径作为备选方案
+                else:
                     try:
-                        data_dir = StarTools.get_data_dir()
-                        if data_dir:
-                            chat_type = "private" if is_private else "group"
-                            file_path = (
-                                Path(str(data_dir))
-                                / "chat_history"
-                                / platform_name
-                                / chat_type
-                                / f"{chat_id}.json"
-                            )
-                            logger.info(f"【会话重置】手动构建路径: {file_path}")
+                        candidate = ContextManager._get_storage_path(
+                            platform_name, is_private, chat_id
+                        )
                     except Exception as path_err:
-                        logger.warning(f"【会话重置】手动构建路径失败: {path_err}")
-                        file_path = None
+                        logger.warning(
+                            "【会话重置】获取上下文文件路径失败: %s", path_err
+                        )
+                        candidate = None
 
-                if file_path and file_path.exists():
+                    if candidate is not None:
+                        candidate = Path(candidate)
+                        if (
+                            self._is_path_within_root(
+                                safe_file_path.parent.parent.parent, candidate
+                            )
+                            and candidate.resolve() == safe_file_path.resolve()
+                        ):
+                            file_path = candidate
+                        else:
+                            logger.warning(
+                                "【会话重置】拒绝越界或不匹配的上下文文件路径: %s",
+                                candidate,
+                            )
+
+                    if file_path is None:
+                        file_path = safe_file_path
+
+                if file_path and file_path.exists() and file_path.is_file():
                     try:
                         file_path.unlink()
                         logger.info(
@@ -4963,6 +5200,11 @@ class ChatPlus(Star):
                             del_err,
                             exc_info=True,
                         )
+                elif file_path and file_path.exists():
+                    logger.warning(
+                        "【会话重置】目标不是普通文件，已跳过删除 path=%s",
+                        file_path,
+                    )
                 elif file_path:
                     logger.info(
                         "【会话重置】会话上下文文件不存在，无需删除 path=%s",
@@ -4972,13 +5214,6 @@ class ChatPlus(Star):
                     logger.warning("【会话重置】无法确定上下文文件路径，跳过删除")
             except Exception:
                 logger.warning("【会话重置】处理上下文文件失败", exc_info=True)
-            # —— 设置历史截止时间戳 ——
-            # 记录当前时间为截止点，后续从平台读取历史时丢弃此时间之前的消息
-            try:
-                ContextManager.set_history_cutoff(chat_id)
-                logger.info("【会话重置】已设置历史截止时间戳 chat_id=%s", chat_id)
-            except Exception:
-                logger.warning("【会话重置】设置历史截止时间戳失败", exc_info=True)
             try:
                 # 将注意力变更落盘，确保重置后的状态被保存
                 if hasattr(AttentionManager, "_save_to_disk"):
@@ -5038,10 +5273,8 @@ class ChatPlus(Star):
                 chat_id,
             )
         except Exception:
-            # 兜底保护：任何异常都不传播，避免影响外部流程
-
             logger.error("【会话重置】执行失败", exc_info=True)
-            pass
+            raise
 
     async def _reset_plugin_data_and_reload(self) -> None:
         """
@@ -5050,29 +5283,12 @@ class ChatPlus(Star):
         注意：
         - 不会删除 AstrBot 官方对话系统中的历史（ConversationManager 维护的官方历史保留）
         - 仅清理本插件维护的内存态与数据目录下的本地缓存文件
-        - 重载通过 PluginManager.reload('chat_plus') 实现，名称与 @register 一致
+        - 调用方可按 metadata.yaml 的插件名请求重载 Chat Plus
         """
         try:
             logger.info("【插件重置】开始: 清理全局缓存并热重载")
-            # 🔧 修复：在清空内存数据之前，先收集所有已知 chat_id
-            # 用于后续设置历史截止时间戳，防止平台旧消息被重新读入
-            _all_chat_ids_for_cutoff = set()
-            try:
-                _all_chat_ids_for_cutoff.update(self.pending_messages_cache.keys())
-                _all_chat_ids_for_cutoff.update(
-                    getattr(AttentionManager, "_attention_map", {}).keys()
-                )
-                _all_chat_ids_for_cutoff.update(
-                    getattr(ProbabilityManager, "_probability_status", {}).keys()
-                )
-                _all_chat_ids_for_cutoff.update(
-                    getattr(ProactiveChatManager, "_chat_states", {}).keys()
-                )
-                _all_chat_ids_for_cutoff.update(
-                    ContextManager._history_cutoff_timestamps.keys()
-                )
-            except Exception:
-                pass
+            # 已知缓存无法枚举平台上的全部会话。只写一次，冷启动后的群同样生效。
+            ContextManager.set_global_history_cutoff()
             try:
                 # 待转正的消息缓存（主动回复模式产生）
                 pending_total = sum(
@@ -5115,7 +5331,6 @@ class ChatPlus(Star):
                 # 最近回复缓存（去重使用）
                 replies_total = sum(len(v) for v in self.recent_replies_cache.values())
                 self.recent_replies_cache.clear()
-                self.raw_reply_cache.clear()
                 self._pending_bot_replies.clear()
                 self._agent_done_flags.clear()
                 self._last_reply_targets.clear()
@@ -5250,6 +5465,7 @@ class ChatPlus(Star):
                 # 等待窗口（key 为 (chat_id, user_id) 元组）
                 window_count = len(self._group_wait_windows)
                 self._group_wait_windows.clear()
+                self._group_wait_window_chats.clear()
                 if window_count:
                     logger.info("【插件重置】已清空等待窗口 清理数=%s", window_count)
             except Exception:
@@ -5283,60 +5499,88 @@ class ChatPlus(Star):
                 logger.warning("【插件重置】清空活跃度/疲劳阻塞失败", exc_info=True)
             try:
                 # 删除本插件数据目录下的持久化缓存文件/目录
-                data_dir = StarTools.get_data_dir()
-                base_path = Path(str(data_dir))
-                # 自定义历史缓存（仅本插件使用的本地历史，非官方）
-                chat_history_dir = base_path / "chat_history"
-                if chat_history_dir.exists():
-                    shutil.rmtree(chat_history_dir, ignore_errors=True)
+                base_path = self._get_plugin_data_root()
+                if base_path is None:
+                    logger.warning("【插件重置】无法解析插件数据目录，跳过落盘文件删除")
+                else:
+                    # 自定义历史缓存（仅本插件使用的本地历史，非官方）
+                    chat_history_dir = base_path / "chat_history"
+                    if (
+                        chat_history_dir.name == "chat_history"
+                        and self._is_path_within_root(base_path, chat_history_dir)
+                        and chat_history_dir.exists()
+                    ):
+                        if chat_history_dir.is_dir() and not chat_history_dir.is_symlink():
+                            shutil.rmtree(chat_history_dir, ignore_errors=True)
 
-                    logger.info(
-                        "【插件重置】已删除自定义历史目录 path=%s",
-                        chat_history_dir,
-                    )
-                # 注意力持久化文件
-                att_file = base_path / "attention_data.json"
-                if att_file.exists():
-                    try:
-                        att_file.unlink()
+                            logger.info(
+                                "【插件重置】已删除自定义历史目录 path=%s",
+                                chat_history_dir,
+                            )
+                        else:
+                            logger.warning(
+                                "【插件重置】自定义历史目标不是普通目录，已跳过 path=%s",
+                                chat_history_dir,
+                            )
+                    # 注意力持久化文件
+                    att_file = base_path / "attention_data.json"
+                    if (
+                        att_file.name == "attention_data.json"
+                        and self._is_path_within_root(base_path, att_file)
+                        and att_file.exists()
+                    ):
+                        try:
+                            if att_file.is_file() and not att_file.is_symlink():
+                                att_file.unlink()
 
-                        logger.info(
-                            "【插件重置】已删除注意力持久化文件 path=%s",
-                            att_file,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "【插件重置】删除注意力持久化文件失败 path=%s",
-                            att_file,
-                            exc_info=True,
-                        )
-                # 主动对话状态持久化文件
-                pcs_file = base_path / "proactive_chat_states.json"
-                if pcs_file.exists():
-                    try:
-                        pcs_file.unlink()
-                    except Exception:
-                        pass
+                                logger.info(
+                                    "【插件重置】已删除注意力持久化文件 path=%s",
+                                    att_file,
+                                )
+                            else:
+                                logger.warning(
+                                    "【插件重置】注意力持久化目标不是普通文件，已跳过 path=%s",
+                                    att_file,
+                                )
+                        except Exception:
+                            logger.warning(
+                                "【插件重置】删除注意力持久化文件失败 path=%s",
+                                att_file,
+                                exc_info=True,
+                            )
+                    # 主动对话状态持久化文件
+                    pcs_file = base_path / "proactive_chat_states.json"
+                    if (
+                        pcs_file.name == "proactive_chat_states.json"
+                        and self._is_path_within_root(base_path, pcs_file)
+                        and pcs_file.exists()
+                    ):
+                        try:
+                            if pcs_file.is_file() and not pcs_file.is_symlink():
+                                pcs_file.unlink()
+                                logger.info(
+                                    "【插件重置】已删除主动对话状态文件 path=%s",
+                                    pcs_file,
+                                )
+                            else:
+                                logger.warning(
+                                    "【插件重置】主动对话状态目标不是普通文件，已跳过 path=%s",
+                                    pcs_file,
+                                )
+                        except Exception:
+                            logger.warning(
+                                "【插件重置】删除主动对话状态文件失败 path=%s",
+                                pcs_file,
+                                exc_info=True,
+                            )
                 # 冷却机制已改为运行态内存；这里不再直接删除 cooldown_data.json。
                 # 旧版冷却持久化残留由启动阶段后台迁移任务按需读取并安全清理，
                 # 避免误删仍承载长期状态的文件。
-                # 🔧 修复：全局重置时，为所有已知会话设置历史截止时间戳
-                # 防止平台 message_history_manager 中的旧消息被重新读入上下文
-                try:
-                    for cid in _all_chat_ids_for_cutoff:
-                        if cid:
-                            ContextManager.set_history_cutoff(cid)
-                    if _all_chat_ids_for_cutoff:
-                        logger.info(
-                            "【插件重置】已为 %d 个会话设置历史截止时间戳",
-                            len(_all_chat_ids_for_cutoff),
-                        )
-                except Exception:
-                    logger.warning("【插件重置】设置历史截止时间戳失败", exc_info=True)
             except Exception:
                 pass
         except Exception as e:
             logger.error(f"插件重置失败: {e}", exc_info=True)
+            raise
 
     async def _perform_initial_checks(self, event: AstrMessageEvent) -> tuple:
         """
@@ -5366,7 +5610,7 @@ class ChatPlus(Star):
         # 获取基本信息
         platform_name = event.get_platform_name()
         is_private = event.is_private_chat()
-        chat_id = event.get_group_id() if not is_private else event.get_sender_id()
+        chat_id = state_id(event)
 
         if self.debug_mode:
             logger.info("【步骤1】基础信息:")
@@ -6035,8 +6279,48 @@ class ChatPlus(Star):
             f"又紧接着出现了 {total_messages} 条追加消息。{scenario_text}。\n"
             "这些追加消息已按发送者名字和ID标出，帮你理解完整对话背景：\n"
             f"{summary_block}\n"
-            f"你只需回复 {sender_name}(ID:{sender_id}) 的当前消息。追加消息是背景参考，"
-            f"直接自然说话即可，不要逐条回复、不要进行任何判断或分析。\n"
+            f"请优先回复 {sender_name}(ID:{sender_id}) 的当前消息——这是你的主要回复对象。\n"
+            "追加消息是你的背景参考，不是任务清单：\n"
+            "- 如果追加消息里确实有值得你顺带一提的内容，可以在同一条回复里自然接一下\n"
+            "- 如果有多个发送者的消息都值得回应，挑最值得说的那个方向自然地回\n"
+            "- 如果追加消息里没什么值得回的，忽略即可，不用硬凑\n"
+            "不管怎么做，直接说出来就好，不要解释你的选择、不要逐条分别回复。\n"
+        )
+
+    def _build_smart_batch_decision_hint(
+        self, event: AstrMessageEvent, smart_batch_summary: dict
+    ) -> str:
+        """构建 Smart 并发批次决策提示（给读空气AI的 yes/no 判断用）。"""
+        if not smart_batch_summary or not smart_batch_summary.get("summary_lines"):
+            return ""
+
+        sender_name = event.get_sender_name() or "当前发送者"
+        sender_id = event.get_sender_id()
+        total_messages = smart_batch_summary.get("total_messages", 0)
+        has_other_senders = smart_batch_summary.get("has_other_senders", False)
+        has_same_sender_followups = smart_batch_summary.get(
+            "has_same_sender_followups", False
+        )
+
+        scenario_parts = []
+        if has_same_sender_followups:
+            scenario_parts.append("当前这个人又补发了后续消息")
+        if has_other_senders:
+            scenario_parts.append("期间还有其他用户插话")
+        if not scenario_parts:
+            scenario_parts.append("当前消息后面还有紧接着的追加消息")
+        scenario_text = "，".join(scenario_parts)
+
+        summary_block = "\n".join(smart_batch_summary.get("summary_lines", []))
+        return (
+            "\n\n[系统提示-Smart并发决策]\n"
+            f"你这次面对的是一个 Smart 并发批次：在 {sender_name}(ID:{sender_id}) 这条当前消息之后，"
+            f"又紧接着出现了 {total_messages} 条追加消息。{scenario_text}。\n"
+            "这些追加消息已按发送者名字和ID标出，出现在下方「紧接着的追加消息」区域中。\n"
+            f"你的判断对象是 {sender_name}(ID:{sender_id}) 的这条当前消息（\"当前新消息\"区域）。\n"
+            "追加消息仅作为背景参考，帮助你理解上下文——不要因为追加消息里出现了有趣的话题就替追加消息做决定。\n"
+            f"{summary_block}\n"
+            "请基于当前消息本身判断是否回复。追加消息是背景，主判断依据仍然是当前消息。\n"
         )
 
     def _update_last_reply_target(
@@ -6071,7 +6355,7 @@ class ChatPlus(Star):
         try:
             platform_name = event.get_platform_name()
             is_private = event.is_private_chat()
-            chat_id = event.get_group_id() if not is_private else event.get_sender_id()
+            chat_id = state_id(event)
             chat_key = ProbabilityManager.get_chat_key(
                 platform_name, is_private, chat_id
             )
@@ -6232,7 +6516,7 @@ class ChatPlus(Star):
         # 获取会话信息
         platform_name = event.get_platform_name()
         is_private = event.is_private_chat()
-        chat_id = event.get_group_id() if not is_private else event.get_sender_id()
+        chat_id = state_id(event)
         pending_cooldown_context = pending_cooldown_context or {}
 
         # 🆕 v1.2.0: 检查是否为主动对话后的回复（在临时提升期内）
@@ -6518,6 +6802,12 @@ class ChatPlus(Star):
                 is_proactive_reply=is_proactive_reply,
                 config=self.config,
                 include_sender_info=self.include_sender_info,
+                # 🧬 身份提示配置（从实例变量传入）
+                enable_identity_prompt=self.enable_identity_prompt,
+                identity_prompt_ai_targets=self.identity_prompt_ai_targets,
+                identity_prompt_include_group_info=self.identity_prompt_include_group_info,
+                enable_group_role_display=self.enable_group_role_display,
+                proactive_reply_context_prompt=self.proactive_reply_context_prompt,
                 # 🆕 v1.2.0: 新增参数
                 is_keyword_triggered=is_keyword_triggered,
                 matched_keyword=matched_trigger_keyword,
@@ -6538,6 +6828,7 @@ class ChatPlus(Star):
                 reasoning_end_marker=self.judgment_reasoning_end_marker,
                 include_persona=self.decision_ai_include_persona,
                 configured_persona_name=self.decision_ai_persona_name,
+                fallback_provider_ids=self.decision_ai_fallback_provider_ids,
             )
             # 🐛 修复：不要在这里删除缓存！
             # pre_decision 模式下，缓存的上下文（已植入记忆）需要在生成回复时使用
@@ -6667,6 +6958,21 @@ class ChatPlus(Star):
                 pass
             return True
 
+    async def _process_group_images(
+        self, event, is_at_message, has_trigger_keyword, *, window_append=False
+    ):
+        """当前消息和同一轮追加图使用一致的范围、提供商、缓存及图片上限。"""
+        return await ImageHandler.process_message_images(
+            event, self.context, self.enable_image_processing, self.image_to_text_scope,
+            self.image_to_text_provider_id, self.image_to_text_prompt,
+            is_at_message, has_trigger_keyword, self.image_to_text_timeout,
+            self.image_description_cache if self.enable_image_description_cache else None,
+            self.max_images_per_message,
+            self_id=str(event.get_self_id()),
+            fallback_provider_ids=self.image_to_text_fallback_provider_ids,
+            window_append=window_append,
+        )
+
     async def _process_message_content(
         self,
         event: AstrMessageEvent,
@@ -6680,6 +6986,7 @@ class ChatPlus(Star):
         is_emoji_message: bool = False,
         is_at_all_message: bool = False,
         persistent_poke_event_text: str = "",
+        wait_window_token: int = 0,
     ) -> tuple:
         """
         处理消息内容（图片处理、上下文格式化）
@@ -6738,20 +7045,7 @@ class ChatPlus(Star):
             processed_message,
             image_urls,
             image_retained,  # 🆕 v1.2.0: 图片是否保留（用于判断是否添加表情包标记）
-        ) = await ImageHandler.process_message_images(
-            event,
-            self.context,
-            self.enable_image_processing,
-            self.image_to_text_scope,
-            self.image_to_text_provider_id,
-            self.image_to_text_prompt,
-            real_is_at_message,
-            has_trigger_keyword,
-            self.image_to_text_timeout,
-            self.image_description_cache,  # 🆕 v1.2.0: 传递图片描述缓存
-            self.max_images_per_message,  # 单条消息最大处理图片数
-            self_id=str(event.get_self_id()),
-        )
+        ) = await self._process_group_images(event, real_is_at_message, has_trigger_keyword)
 
         if not should_continue:
             logger.info("图片处理后决定丢弃此消息（图片被过滤或处理失败）")
@@ -6835,17 +7129,47 @@ class ChatPlus(Star):
         # 🆕 v1.2.0: 使用缓存管理器统一处理缓存
         # 注意: content 和 image_urls 在此保留完整信息（含 [图片] 标记和原始路径），
         # 供当前消息保存时使用。进入缓存时由 cache_manager.add_to_cache 统一剥离。
+
+        # 🆕 预先解析发送者群身份（后续用于缓存和元数据注入）
+        _cached_group_role = ""
+        _cached_gid = str(event.get_group_id() or "")
+        if self.enable_group_role_display and self.include_sender_info:
+            try:
+                _cached_uid = str(event.get_sender_id() or "")
+                if _cached_gid and _cached_uid:
+                    _cached_group_role = await GroupRoleResolver.resolve_role(
+                        event, _cached_gid, _cached_uid
+                    )
+            except Exception:
+                pass
+
+        # 🆕 同步提取群名称（用于缓存，使 add_metadata_from_cache 可附加环境标签）
+        _cached_group_name = ""
+        if _cached_gid:
+            try:
+                msg_obj = getattr(event, "message_obj", None)
+                if msg_obj:
+                    grp = getattr(msg_obj, "group", None)
+                    if grp:
+                        gn = getattr(grp, "group_name", None)
+                        if gn and str(gn).strip():
+                            _cached_group_name = str(gn).strip()
+            except Exception:
+                pass
+
         cached_message = {
             "role": "user",
             "content": processed_message,  # 处理后的消息（可能含 [图片]/[图片内容:xxx]/视频/语音/文件标记）
             "timestamp": time.time(),
             "message_id": current_message_id,
+            **ContextManager.cache_ids(event),
             # 保存发送者信息，用于转正时添加正确的元数据
             "sender_id": event.get_sender_id(),
             "sender_name": event.get_sender_name(),
-            "message_timestamp": event.message_obj.timestamp
-            if hasattr(event, "message_obj") and hasattr(event.message_obj, "timestamp")
-            else None,
+            "group_role": _cached_group_role,  # 🆕 群身份标签
+            "group_id": _cached_gid,  # 🆕 群ID（用于环境标注）
+            "group_name": _cached_group_name,  # 🆕 群名称（用于环境标注）
+            "message_timestamp": ContextManager._get_event_message_timestamp(event),
             # 保存@别人的信息（如果存在）
             "mention_info": mention_info,
             "group_seq": current_group_seq,
@@ -6855,9 +7179,12 @@ class ChatPlus(Star):
             # 🆕 v1.0.9: 保存戳一戳信息（如果存在）
             "poke_info": poke_info,
             "persistent_poke_event_text": persistent_poke_event_text,
+            "poke_trace_text": "",
             "image_urls": image_urls or [],
-            # 🆕 非图片媒体信息（路径已内联到 content 中，字典字段作元数据）
+            # 🆕 非图片媒体信息（路径已内联到 content 中，字典字段作元数据，供第三方插件使用）
             "audio_urls": _media_audio_urls,
+            "video_paths": _media_video_paths,
+            "file_infos": _media_file_infos,
             "is_at_all_message": is_at_all_message,
             # 🔧 修复：保存单独无信息@消息标记，用于生成正确的系统提示词
             "is_empty_at": is_empty_at,
@@ -6937,7 +7264,7 @@ class ChatPlus(Star):
         poke_trace_text = ""
         if (
             self.poke_trace_enabled
-            and self._is_poke_enabled_in_group(chat_id)
+            and self._is_poke_enabled_in_group(raw_id(chat_id))
             and self._check_and_consume_poke_trace(chat_id, event.get_sender_id())
         ):
             _n = self._safe_sender_display(event)
@@ -6945,6 +7272,14 @@ class ChatPlus(Star):
             poke_trace_text = f"[戳过对方提示]你刚刚戳过这条消息的发送者{_n}(ID:{_id})"
             if self.debug_mode:
                 logger.info(f"  已添加戳过对方提示: 目标={_n}(ID:{_id})")
+
+        if isinstance(cached_message, dict):
+            cached_message["poke_trace_text"] = poke_trace_text
+
+        # 🆕 发送者群身份（复用上方已缓存的解析结果，避免重复 API 调用）
+        _sender_role = _cached_group_role if (
+            self.enable_group_role_display and self.include_sender_info
+        ) else ""
 
         message_text_for_ai = MessageProcessor.add_metadata_to_message(
             event,
@@ -6960,6 +7295,8 @@ class ChatPlus(Star):
             is_at_all_message=is_at_all_message,
             persistent_poke_event_text=persistent_poke_event_text,
             poke_trace_text=poke_trace_text,
+            include_environment_info=self.include_environment_info,
+            group_role=_sender_role,  # 🆕 传递群身份标签
         )
 
         # [戳一戳提示] 不在消息内注入，而是由 format_context_for_ai 追加到分隔符之外
@@ -6971,16 +7308,22 @@ class ChatPlus(Star):
                 _sender_name = (
                     str(poke_info.get("sender_name", "") or "").strip() or "未知用户"
                 )
+                _sender_role = str(poke_info.get("sender_group_role", "") or "").strip()
                 _sender_display = (
                     f"{_sender_name}(ID:{_sender_id})" if _sender_id else _sender_name
                 )
+                if _sender_role:
+                    _sender_display += f"[{_sender_role}]"
                 _target_id = str(poke_info.get("target_id", "") or "")
                 _target_name = (
                     str(poke_info.get("target_name", "") or "").strip() or "未知用户"
                 )
+                _target_role = str(poke_info.get("target_group_role", "") or "").strip()
                 _target_display = (
                     f"{_target_name}(ID:{_target_id})" if _target_id else _target_name
                 )
+                if _target_role:
+                    _target_display += f"[{_target_role}]"
                 if _is_poke_bot:
                     _poke_notice_text = (
                         f"[戳一戳提示]有人在戳你，戳你的人是{_sender_display}"
@@ -7116,262 +7459,12 @@ class ChatPlus(Star):
         # max_context == -1: 不限制，获取所有历史
         # max_context > 0: 限制为指定数量
 
-        # 🆕 v1.2.0: 准备缓存消息用于新的统一获取方法
-        # 🔧 v1.2.3.hotfix.2: 缓存消息不再在此处（Step A）准备并传入
-        # get_history_messages_with_fallback。该函数返回后由
-        # merge_cache_to_history (Step C) 统一负责缓存消息的读取、
-        # 过滤（排除 window_buffered 和当前消息）、去重和合并。
-        # 此变更避免了 Step A / Step C 双路径同时合并导致的缓存
-        # 消息重复和 window_buffered 消息错位问题。
-        cached_astrbot_messages_for_fallback = []
-
-        # 🆕 v1.2.0: 使用新的统一方法获取历史消息（优先官方存储，回退自定义存储）
-        if isinstance(max_context, int) and max_context == 0:
-            # 配置为0，不获取任何历史上下文
-            history_messages = []
-            if self.debug_mode:
-                logger.info("  配置为0，跳过历史上下文获取")
-        else:
-            # 使用新的统一方法：优先官方存储，回退自定义存储，自动拼接缓存消息
-            history_messages = await ContextManager.get_history_messages_with_fallback(
-                event=event,
-                max_messages=max_context,
-                context=self.context,
-                cached_messages=cached_astrbot_messages_for_fallback,
-            )
-            if self.debug_mode:
-                _log_msgs("历史-统一获取（官方优先+缓存）", history_messages)
-
-        # 🆕 v1.2.0: 官方历史已在 get_history_messages_with_fallback 中处理
-        # 以下为兼容性代码：尝试从 conversation_manager 获取额外的对话历史
-        # 注意：message_history_manager 和 conversation_manager 是两个不同的存储
-        # - message_history_manager: 存储平台消息历史（platform_message_history 表）
-        # - conversation_manager: 存储 LLM 对话历史（conversations 表）
-        if not (isinstance(max_context, int) and max_context == 0):
-            try:
-                cm = self.context.conversation_manager
-                if cm:
-                    uid = event.unified_msg_origin
-                    cid = await cm.get_curr_conversation_id(uid)
-                    if cid:
-                        conv = await cm.get_conversation(
-                            unified_msg_origin=uid, conversation_id=cid
-                        )
-                        official_history = None
-                        if conv is not None:
-                            if getattr(conv, "history", None):
-                                try:
-                                    official_history = json.loads(conv.history)
-                                except Exception:
-                                    official_history = None
-                            if official_history is None and getattr(
-                                conv, "content", None
-                            ):
-                                if isinstance(conv.content, list):
-                                    official_history = conv.content
-                                else:
-                                    try:
-                                        official_history = json.loads(conv.content)
-                                    except Exception:
-                                        official_history = None
-                        if (
-                            isinstance(official_history, list)
-                            and len(official_history) > 0
-                        ):
-                            if self.debug_mode:
-                                try:
-                                    logger.info(
-                                        f"  官方历史原始条数: {len(official_history)}"
-                                    )
-                                    if isinstance(max_context, int) and max_context > 0:
-                                        logger.info(
-                                            f"  官方历史选取窗口: 末尾 {max_context} 条"
-                                        )
-                                    else:
-                                        logger.info("  官方历史选取窗口: 全量")
-                                    _raw_prev = []
-                                    for r in official_history[
-                                        -min(5, len(official_history)) :
-                                    ]:
-                                        _s = (
-                                            r.get("content", "")
-                                            if isinstance(r, dict)
-                                            else str(r)
-                                        )
-                                        _s = str(_s).replace("\n", " ")
-                                        if len(_s) > 80:
-                                            _s = _s[:80] + "…"
-                                        _raw_prev.append(_s)
-                                    if _raw_prev:
-                                        logger.info(
-                                            "  官方历史-原始预览: "
-                                            + " | ".join(_raw_prev)
-                                        )
-                                except Exception:
-                                    pass
-                            hist_msgs = []
-                            self_id = event.get_self_id()
-                            platform_name = event.get_platform_name()
-                            is_private_chat = event.is_private_chat()
-                            default_user_name = "对方" if is_private_chat else "群友"
-                            history_user_prefix = "history_user"
-                            # 根据 max_context 决定截取范围
-                            # -1: 不限制，使用全量
-                            # > 0: 限制为指定数量
-                            if isinstance(max_context, int):
-                                if max_context == -1:
-                                    msgs_iter = official_history  # 不限制
-                                elif max_context > 0:
-                                    msgs_iter = official_history[
-                                        -max_context:
-                                    ]  # 限制数量
-                                else:
-                                    msgs_iter = []  # max_context == 0 时不应走到这里
-                            else:
-                                msgs_iter = official_history  # 非整数时默认全量
-                            for idx, msg in enumerate(msgs_iter):
-                                if (
-                                    isinstance(msg, dict)
-                                    and "role" in msg
-                                    and "content" in msg
-                                ):
-                                    m = AstrBotMessage()
-                                    m.message_str = (
-                                        ContextManager._content_to_safe_text(
-                                            msg.get("content")
-                                        )
-                                    )
-                                    m.platform_name = platform_name
-                                    _ts = (
-                                        msg.get("timestamp")
-                                        or msg.get("ts")
-                                        or msg.get("time")
-                                    )
-                                    try:
-                                        m.timestamp = (
-                                            int(float(_ts)) if _ts else int(time.time())
-                                        )
-                                    except Exception:
-                                        m.timestamp = int(time.time())
-                                    m.type = (
-                                        MessageType.GROUP_MESSAGE
-                                        if not is_private_chat
-                                        else MessageType.FRIEND_MESSAGE
-                                    )
-                                    if not is_private_chat:
-                                        m.group_id = event.get_group_id()
-                                    m.self_id = self_id
-                                    m.session_id = getattr(
-                                        event, "session_id", None
-                                    ) or (
-                                        event.get_sender_id()
-                                        if is_private_chat
-                                        else event.get_group_id()
-                                    )
-                                    raw_message_id = (
-                                        msg.get("message_id")
-                                        or msg.get("id")
-                                        or msg.get("mid")
-                                        or ""
-                                    )
-                                    m.message_id = (
-                                        str(raw_message_id)
-                                        or f"official_{idx}_{m.timestamp}"
-                                    )
-
-                                    if msg["role"] == "assistant":
-                                        m.sender = MessageMember(
-                                            user_id=self_id, nickname="AI"
-                                        )
-                                    else:
-                                        sender_info = (
-                                            msg.get("sender")
-                                            if isinstance(msg.get("sender"), dict)
-                                            else None
-                                        )
-                                        sender_id = None
-                                        sender_name = None
-                                        if sender_info:
-                                            sender_id = (
-                                                sender_info.get("user_id")
-                                                or sender_info.get("id")
-                                                or sender_info.get("uid")
-                                                or sender_info.get("qq")
-                                                or sender_info.get("uin")
-                                            )
-                                            sender_name = sender_info.get(
-                                                "nickname"
-                                            ) or sender_info.get("name")
-                                        sender_id = (
-                                            str(sender_id)
-                                            if sender_id is not None
-                                            else f"{history_user_prefix}_{idx}"
-                                        )
-                                        sender_name = sender_name or default_user_name
-                                        m.sender = MessageMember(
-                                            user_id=sender_id,
-                                            nickname=sender_name,
-                                        )
-                                    hist_msgs.append(m)
-                            # 🔧 修复：按历史截止时间戳过滤，丢弃插件重置之前的旧消息
-                            _cutoff_ts = ContextManager.get_history_cutoff(chat_id)
-                            if _cutoff_ts > 0 and hist_msgs:
-                                _before = len(hist_msgs)
-                                hist_msgs = [
-                                    _m
-                                    for _m in hist_msgs
-                                    if (getattr(_m, "timestamp", 0) or 0) >= _cutoff_ts
-                                ]
-                                _filtered = _before - len(hist_msgs)
-                                if _filtered > 0:
-                                    logger.info(
-                                        f"  官方历史截止过滤: 丢弃 {_filtered} 条旧消息"
-                                    )
-                            if hist_msgs:
-                                if history_messages:
-                                    existing_contents = set()
-                                    for _existing in history_messages:
-                                        content = None
-                                        if isinstance(_existing, AstrBotMessage):
-                                            content = getattr(
-                                                _existing, "message_str", None
-                                            )
-                                        elif isinstance(_existing, dict):
-                                            content = (
-                                                ContextManager._make_content_hashable(
-                                                    _existing.get("content")
-                                                )
-                                            )
-                                        elif isinstance(content, (list, dict)):
-                                            content = (
-                                                ContextManager._make_content_hashable(
-                                                    content
-                                                )
-                                            )
-                                        if content is not None:
-                                            existing_contents.add(content)
-
-                                    for hm in hist_msgs:
-                                        if (
-                                            hm.message_str
-                                            and hm.message_str in existing_contents
-                                        ):
-                                            continue
-                                        history_messages.append(hm)
-                                        if hm.message_str:
-                                            existing_contents.add(hm.message_str)
-                                else:
-                                    history_messages = hist_msgs
-                                if self.debug_mode:
-                                    logger.info("  已合并官方历史")
-                                    _log_msgs("历史-合并官方", history_messages)
-                        elif self.debug_mode:
-                            logger.info("  未获取到官方历史")
-            except Exception as _:
-                pass
-        else:
-            if self.debug_mode:
-                logger.info("  跳过官方历史读取: max_context_messages=0")
+        # conversations、平台历史和本地文件是相互重叠的存储来源，按优先级只取一份。
+        history_messages = await ContextManager.get_history_messages_with_fallback(
+            event=event, max_messages=max_context, context=self.context
+        )
+        if self.debug_mode:
+            _log_msgs("历史-统一获取", history_messages)
 
         # 🆕 v1.2.0: 使用缓存管理器统一处理缓存读取和合并
         cached_count = 0
@@ -7383,14 +7476,12 @@ class ChatPlus(Star):
         else:
             # 使用缓存管理器合并缓存消息
             # 🔧 v1.2.3.hotfix.3: 不再使用 exclude_current 位置排除；
-            # 当前消息在上下文构建阶段尚未入缓存，传入 current_message_id=None
-            # 表示不排除任何缓存消息（若有并发场景可通过显式 message_id 精确排除）
             history_messages, cached_count, dedup_skipped = (
                 self.cache_manager.merge_cache_to_history(
                     chat_id=chat_id,
                     history_messages=history_messages,
                     event=event,
-                    current_message_id=None,
+                    current_message_id=self._get_message_id(event),
                 )
             )
 
@@ -7438,7 +7529,11 @@ class ChatPlus(Star):
             )
 
         # 获取窗口缓冲消息（独立于历史上下文，拼接到当前消息下方）
-        window_buffered_msgs = self.cache_manager.get_window_buffered_messages(chat_id)
+        window_buffered_msgs = self._get_merged_window_messages(
+            chat_id,
+            str(event.get_sender_id()),
+            wait_window_token,
+        )
         if self.debug_mode and window_buffered_msgs:
             logger.info(f"  [窗口缓冲] 发现 {len(window_buffered_msgs)} 条窗口缓冲消息")
 
@@ -7452,6 +7547,7 @@ class ChatPlus(Star):
             include_sender_info=self.include_sender_info,
             window_buffered_messages=window_buffered_msgs,
             poke_notice=_poke_notice_text,
+            include_environment_info=self.include_environment_info,
         )
 
         if self.debug_mode:
@@ -7478,6 +7574,25 @@ class ChatPlus(Star):
             single_at_message_context,  # 单独无信息@消息的结构化上下文，仅供回复阶段使用
         )
 
+    def _cache_busy_turn(self, event, chat_id, message_id, current, token):
+        """超时时退回原始输入及其附属消息，不让下一轮越过未完成的发送。"""
+        event.call_llm = True
+        batch = self._smart_batch_snapshots.pop(message_id, [])
+        for item in [current, *batch]:
+            if not item:
+                continue
+            cached = dict(item)
+            for key in ("window_buffered", "smart_batch_dynamic_hint", "gww_merge_group_id"):
+                cached.pop(key, None)
+            self.cache_manager.add_to_cache(chat_id, cached, source="会话忙碌-保留输入")
+        if token > 0:
+            self.cache_manager.convert_window_buffered_to_regular(
+                chat_id, str(event.get_sender_id()), token=token,
+                merge_group_id=self._get_smart_merge_group_id(current),
+            )
+        self._message_cache_snapshots.pop(message_id, None)
+        logger.info(f"[并发保护] 会话 {chat_id} 等待超时，保留本轮输入并跳过生成")
+
     async def _refresh_history_after_wait(
         self,
         event: AstrMessageEvent,
@@ -7485,157 +7600,41 @@ class ChatPlus(Star):
         current_history: list,
         max_context: int,
     ) -> Optional[List]:
-        """
-        🆕 v1.2.2-hotfix.1: 并发等待后刷新历史消息
-
-        在并发等待期间，前一条消息的AI回复可能已经保存到官方对话历史中。
-        此方法从官方对话系统获取最新历史，与当前历史比较，
-        如果发现新消息则返回更新后的历史列表，否则返回None。
-
-        Args:
-            event: 消息事件
-            chat_id: 聊天ID
-            current_history: 当前历史消息列表
-            max_context: 最大上下文数量
-
-        Returns:
-            更新后的历史消息列表，或None（如果无变化）
-        """
+        """等待结束后使用与普通消息相同的来源。窗口已满时，条数相同也可能换了消息。"""
         try:
-            cm = self.context.conversation_manager
-            if not cm:
-                return None
-
-            uid = event.unified_msg_origin
-            cid = await cm.get_curr_conversation_id(uid)
-            if not cid:
-                return None
-
-            conv = await cm.get_conversation(
-                unified_msg_origin=uid, conversation_id=cid
+            max_context = int(max_context)
+        except (TypeError, ValueError, OverflowError):
+            max_context = -1
+        if not max_context:
+            return None
+        try:
+            refreshed = await ContextManager.get_history_messages_with_fallback(
+                event=event, max_messages=max_context, context=self.context
             )
-            if not conv or not conv.history:
-                return None
+            refreshed, _, _ = self.cache_manager.merge_cache_to_history(
+                chat_id=chat_id, history_messages=refreshed, event=event,
+                current_message_id=self._get_message_id(event),
+            )
+            if max_context > 0:
+                refreshed = refreshed[-max_context:]
 
-            try:
-                official_history = json.loads(conv.history)
-            except (json.JSONDecodeError, TypeError):
-                return None
-
-            if not isinstance(official_history, list) or len(official_history) == 0:
-                return None
-
-            self_id = event.get_self_id()
-            platform_name = event.get_platform_name()
-            is_private_chat = event.is_private_chat()
-
-            try:
-                max_context = int(max_context)
-            except (TypeError, ValueError):
-                max_context = -1
-
-            if isinstance(max_context, int) and max_context > 0:
-                msgs_iter = official_history[-max_context:]
-            elif isinstance(max_context, int) and max_context == 0:
-                return None
-            else:
-                msgs_iter = official_history
-
-            refreshed_msgs = []
-            for idx, msg in enumerate(msgs_iter):
-                if (
-                    not isinstance(msg, dict)
-                    or "role" not in msg
-                    or "content" not in msg
-                ):
-                    continue
-
-                m = AstrBotMessage()
-                m.message_str = ContextManager._content_to_safe_text(msg.get("content"))
-                m.platform_name = platform_name
-                _ts = msg.get("timestamp") or msg.get("ts") or msg.get("time")
-                try:
-                    m.timestamp = int(float(_ts)) if _ts else int(time.time())
-                except Exception:
-                    m.timestamp = int(time.time())
-                m.type = (
-                    MessageType.GROUP_MESSAGE
-                    if not is_private_chat
-                    else MessageType.FRIEND_MESSAGE
-                )
-                if not is_private_chat:
-                    m.group_id = event.get_group_id()
-                m.self_id = self_id
-                m.session_id = getattr(event, "session_id", None) or (
-                    event.get_sender_id() if is_private_chat else event.get_group_id()
-                )
-                raw_message_id = (
-                    msg.get("message_id") or msg.get("id") or msg.get("mid") or ""
-                )
-                m.message_id = (
-                    str(raw_message_id) or f"official_refresh_{idx}_{m.timestamp}"
-                )
-
-                if msg["role"] == "assistant":
-                    m.sender = MessageMember(user_id=self_id, nickname="AI")
-                else:
-                    sender_info = (
-                        msg.get("sender")
-                        if isinstance(msg.get("sender"), dict)
-                        else None
+            def snapshot(messages):
+                return [
+                    (
+                        getattr(msg, "message_id", ""),
+                        getattr(msg, "timestamp", None),
+                        getattr(msg, "sender", None),
+                        getattr(msg, "message_str", None),
+                        getattr(msg, "_chatplus_pending", False),
                     )
-                    sender_id = None
-                    sender_name = None
-                    if sender_info:
-                        sender_id = (
-                            sender_info.get("user_id")
-                            or sender_info.get("id")
-                            or sender_info.get("uid")
-                            or sender_info.get("qq")
-                            or sender_info.get("uin")
-                        )
-                        sender_name = sender_info.get("nickname") or sender_info.get(
-                            "name"
-                        )
-                    sender_id = (
-                        str(sender_id)
-                        if sender_id is not None
-                        else f"refresh_user_{idx}"
-                    )
-                    sender_name = sender_name or ("对方" if is_private_chat else "群友")
-                    m.sender = MessageMember(user_id=sender_id, nickname=sender_name)
-
-                refreshed_msgs.append(m)
-
-            _cutoff_ts = ContextManager.get_history_cutoff(chat_id)
-            if _cutoff_ts > 0 and refreshed_msgs:
-                refreshed_msgs = [
-                    _m
-                    for _m in refreshed_msgs
-                    if (getattr(_m, "timestamp", 0) or 0) >= _cutoff_ts
+                    for msg in messages or ()
                 ]
 
-            refreshed_msgs, _, _ = self.cache_manager.merge_cache_to_history(
-                chat_id=chat_id,
-                history_messages=refreshed_msgs,
-                event=event,
-                current_message_id=None,
-            )
-
-            if (
-                isinstance(max_context, int)
-                and max_context > 0
-                and len(refreshed_msgs) > max_context
-            ):
-                refreshed_msgs = refreshed_msgs[-max_context:]
-
-            if len(refreshed_msgs) <= len(current_history):
+            if snapshot(refreshed) == snapshot(current_history):
                 return None
-
-            return refreshed_msgs
-
-        except Exception as e:
-            logger.warning(f"[并发刷新] 获取最新历史失败: {e}")
+            return refreshed
+        except Exception as exc:
+            logger.warning(f"[并发刷新] 获取最新历史失败: {exc}")
             return None
 
     async def _generate_and_send_reply(
@@ -7819,9 +7818,49 @@ class ChatPlus(Star):
                         f"【步骤12】工具提醒将按人格过滤 {len(allowed_tool_names_for_reminder)} 个工具"
                     )
 
-            # 🆕 从 event extras 读取语音URL（视频/文件路径已内联到 final_message 中）
+            # 🆕 从 event extras 读取语音/视频/文件URL（供第三方插件访问）
             _media_audio_urls = event.get_extra("_plugin_media_audio_urls", []) or []
+            _media_video_paths = event.get_extra("_plugin_media_video_paths", []) or []
+            _media_file_infos = event.get_extra("_plugin_media_file_infos", []) or []
 
+            # ── 身份提示：构建回复AI身份信息 ──
+            _reply_identity_prompt_block = ""
+            if self.enable_identity_prompt:
+                _id_targets = self.identity_prompt_ai_targets
+                if _id_targets in ("reply_only", "decision_and_reply", "reply_and_proactive", "all_four"):
+                    _self_id_r = str(event.get_self_id() or "")
+                    _self_name_r = await IdentityPromptBuilder.resolve_self_name_async(event)
+                    _inc_group_r = self.identity_prompt_include_group_info
+                    _gid_r = str(event.get_group_id() or "")
+                    _gname_r = None
+                    if _inc_group_r:
+                        _gname_r, _gid_r = await IdentityPromptBuilder.resolve_group_info(
+                            event, group_id=_gid_r, include_group_info=True
+                        )
+                    # 🆕 解析 bot 自身的群角色
+                    _reply_role = ""
+                    if self.enable_group_role_display:
+                        try:
+                            if _gid_r and _self_id_r:
+                                _reply_role = await GroupRoleResolver.resolve_role(
+                                    event, _gid_r, str(_self_id_r)
+                                )
+                        except Exception:
+                            pass
+                        if not _reply_role:
+                            _reply_role = "身份解析失败"
+                    _reply_identity_prompt_block = IdentityPromptBuilder.build(
+                        self_name=_self_name_r,
+                        self_id=_self_id_r,
+                        group_name=_gname_r,
+                        group_id=_gid_r,
+                        include_group_info=_inc_group_r,
+                        group_role=_reply_role,  # 🆕
+                        log_prefix="[回复AI-身份提示]",
+                    )
+
+            if self._retired:
+                return
             reply_result = await ReplyHandler.generate_reply(
                 event,
                 self.context,
@@ -7830,6 +7869,8 @@ class ChatPlus(Star):
                 self.reply_ai_prompt_mode,
                 image_urls,  # 传递图片URL列表
                 audio_urls=_media_audio_urls,  # 🆕 传递语音/音频URL列表
+                video_paths=_media_video_paths,  # 🆕 传递视频路径列表
+                file_infos=_media_file_infos,  # 🆕 传递文件信息列表
                 include_sender_info=self.include_sender_info,
                 include_timestamp=self.include_timestamp,  # 🔧 v1.2.0: 补传时间戳开关，确保contexts格式与prompt一致
                 history_messages=history_messages,  # 🔧 修复：传递历史消息用于构建contexts
@@ -7840,12 +7881,15 @@ class ChatPlus(Star):
                 pending_cooldown_context=pending_cooldown_context,
                 single_at_message_context=single_at_message_context,
                 smart_batch_reply_hint=smart_batch_reply_hint,
+                identity_prompt_block=_reply_identity_prompt_block,
             )
         except Exception as e:
             ai_error_flag = True
             logger.error(f"生成AI回复时发生未捕获异常: {e}", exc_info=True)
-            reply_result = event.plain_result(f"生成回复时发生错误: {str(e)}")
+            reply_result = event.plain_result("生成回复时发生错误，请查看 AstrBot 日志")
 
+        if self._retired:
+            return
         if (
             not ai_error_flag
             and hasattr(reply_result, "is_llm_result")
@@ -7960,6 +8004,11 @@ class ChatPlus(Star):
                     persistent_poke_event_text=last_cached.get(
                         "persistent_poke_event_text", ""
                     ),
+                    poke_trace_text=last_cached.get("poke_trace_text", ""),
+                    include_environment_info=self.include_environment_info,
+                    group_id=last_cached.get("group_id", ""),
+                    group_name=last_cached.get("group_name", ""),
+                    group_role=last_cached.get("group_role", ""),
                 )
 
                 logger.info(
@@ -7968,14 +8017,22 @@ class ChatPlus(Star):
                 )
 
                 # 清理系统提示（保存前过滤）
-                message_to_save = MessageCleaner.clean_message(message_to_save)
+                cleaned_message_to_save = MessageCleaner.clean_message(message_to_save)
+                message_to_save = (
+                    cleaned_message_to_save
+                    if cleaned_message_to_save != ""
+                    else message_to_save
+                )
                 logger.info(
                     f"[戳一戳保存] clean后内容前150字符: {message_to_save[:150]}"
                 )
 
             # 如果从缓存获取失败，使用当前处理后的消息并添加元数据
-            if not message_to_save:
-                logger.warning("⚠️ 缓存中无消息，使用当前处理后的消息（这不应该发生！）")
+            if message_to_save == "":
+                logger.debug("未找到缓存正文，从当前事件恢复消息元数据")
+                last_cached = last_cached if isinstance(last_cached, dict) else {}
+                mention_info = last_cached.get("mention_info")
+                is_at_all_message = event.get_extra("is_at_all_message", False)
                 # 🆕 v1.0.4: 确定触发方式
                 trigger_type = None
                 if has_trigger_keyword:
@@ -8005,10 +8062,22 @@ class ChatPlus(Star):
                     )
                     if last_cached
                     else "",
+                    poke_trace_text=last_cached.get("poke_trace_text", "")
+                    if isinstance(last_cached, dict)
+                    else "",
+                    include_environment_info=self.include_environment_info,
+                    group_role=last_cached.get("group_role", "")
+                    if last_cached
+                    else "",
                 )
 
                 # 清理系统提示（保存前过滤）
-                message_to_save = MessageCleaner.clean_message(message_to_save)
+                cleaned_message_to_save = MessageCleaner.clean_message(message_to_save)
+                message_to_save = (
+                    cleaned_message_to_save
+                    if cleaned_message_to_save != ""
+                    else message_to_save
+                )
 
             if self.debug_mode:
                 logger.info(f"  准备保存的完整消息: {message_to_save[:300]}...")
@@ -8141,33 +8210,23 @@ class ChatPlus(Star):
 
             # 🔧 修复：当插件发起 LLM 请求时，标记已调用 LLM，
             # 阻止框架 ProcessStage 对 @消息触发第二次默认 LLM 调用路径
+            if not self._is_enabled(event):
+                return
             if isinstance(reply_result, ProviderRequest):
+                event.set_extra("_gcp_active_reply", True)
                 event.call_llm = True
+                # 交回平台前补登记后加载的插件，首轮就能识别其注入内容。
+                self._install_per_plugin_context_tracking()
 
             yield reply_result
 
-            # 🔧 安全兜底：agent完整流程结束后，检查是否有未保存的累积回复
-            # 正常情况下，on_llm_response 设置 _agent_done_flags，after_message_sent 完成保存。
-            # 但极少数边界情况下（如工具直接发送结果给用户，agent跳过on_agent_done），
-            # on_llm_response 不会触发，累积的回复就不会被保存。此处作为安全网兜底。
-            message_id = self._get_message_id(event)
-            if (
-                message_id in self._pending_bot_replies
-                and self._pending_bot_replies[message_id]
-            ):
-                logger.warning(
-                    f"[安全兜底] 检测到 {len(self._pending_bot_replies[message_id])} 段未保存的累积回复"
-                    f"（on_llm_response可能未触发），执行兜底保存"
-                )
-                try:
-                    await self._finalize_bot_reply_save(event, message_id)
-                except Exception as fallback_err:
-                    logger.error(
-                        f"[安全兜底] 兜底保存失败: {fallback_err}", exc_info=True
-                    )
+            # 4.30.5 可能先回调发送成功，再结束本轮 Agent。这里只结算已确认的片段。
+            message_id = self._get_processing_id(event)
+            if self._pending_bot_replies.get(message_id):
+                await self._finalize_bot_reply_save(event, message_id)
 
             if self.debug_mode:
-                logger.info("【步骤13.9】回复已通过yield发送")
+                logger.info("【步骤13.9】平台已完成本轮回复处理")
         else:
             # 🔧 重要修复：即使跳过发送，也要设置标记，防止平台兜底处理@消息
             if event.is_at_or_wake_command:
@@ -8181,6 +8240,14 @@ class ChatPlus(Star):
         # 🆕 记录已发送的回复（用于后续去重检查）
         # 仅记录字符串型即时回复；LLM结果在 after_message_sent 钩子中记录
         # 🔧 只在非重复消息时记录到缓存
+        if not event.get_extra("_gcp_reply_sent", False):
+            # 被拦截和发送失败仍保留用户侧上下文。已进入保存阶段的消息不盲目重试。
+            message_id = self._get_message_id(event)
+            if (message_id in self.processing_sessions and message_id in self._message_cache_snapshots
+                    and message_id not in self._duplicate_blocked_messages):
+                await self._save_user_messages_on_duplicate_block(event, message_id)
+            return
+
         if reply_text and not is_provider_request and not is_duplicate_blocked:
             if chat_id not in self.recent_replies_cache:
                 self.recent_replies_cache[chat_id] = []
@@ -8206,12 +8273,50 @@ class ChatPlus(Star):
                     f"【消息过滤】已记录回复到缓存，当前缓存数: {len(self.recent_replies_cache[chat_id])}"
                 )
 
-        # 🆕 v1.1.0: 记录AI回复（用于主动对话功能）
         if self.proactive_enabled:
             chat_key = ProbabilityManager.get_chat_key(
                 platform_name, is_private, chat_id
             )
-            # 在实际记录回复前，若处于主动对话临时提升阶段，则在此时机取消临时提升（AI已决定回复）
+
+            # ✅ 在AI决定回复时，检查是否为主动对话成功
+            state = ProactiveChatManager.get_chat_state(chat_key)
+            proactive_active = state.get("proactive_active", False)
+            outcome_recorded = state.get("proactive_outcome_recorded", False)
+            last_proactive_time = state.get("last_proactive_time", 0)
+            current_time = time.time()
+
+            # 检查是否在提升期内
+            boost_duration = self.proactive_temp_boost_duration
+            in_boost_period = (current_time - last_proactive_time) <= boost_duration
+
+            # 只有主动对话活跃、未判定过、且在提升期内，才判定为成功
+            if proactive_active and not outcome_recorded and in_boost_period:
+                # 检测是否快速回复（30秒内）
+                is_quick_reply = (current_time - last_proactive_time) <= 30
+
+                # 检测是否多人回复（基于追踪器）
+                is_multi_user = False
+                if chat_key in self._proactive_reply_users:
+                    tracked_proactive_time = float(
+                        self._proactive_reply_users[chat_key].get("proactive_time", 0)
+                    )
+                    if abs(tracked_proactive_time - float(last_proactive_time)) < 1e-6:
+                        is_multi_user = (
+                            len(self._proactive_reply_users[chat_key]["users"]) >= 2
+                        )
+
+                # 记录成功互动（AI真正决定回复，才算成功）
+                ProactiveChatManager.record_proactive_success(
+                    chat_key, self.config, is_quick_reply, is_multi_user
+                )
+
+                if self.debug_mode:
+                    logger.info(
+                        f"✅ [主动对话成功] 群{chat_key} - "
+                        f"AI决定回复，快速回复={is_quick_reply}, 多人回复={is_multi_user}"
+                    )
+
+            # 取消主动对话的临时概率提升与连续尝试（AI已决定回复）
             ProactiveChatManager.check_and_handle_reply_after_proactive(
                 chat_key, self.config, force=True
             )
@@ -8320,70 +8425,14 @@ class ChatPlus(Star):
                         recent_messages = []
                     else:
                         # 准备缓存消息
-                        cached_astrbot_messages_for_freq = []
-                        if (
-                            chat_id in self.pending_messages_cache
-                            and self.pending_messages_cache[chat_id]
-                        ):
-                            # 🔧 修复：过滤过期的缓存消息，避免使用已过期但未清理的消息
-                            cached_messages_raw = (
-                                ProactiveChatManager.filter_expired_cached_messages(
-                                    self.pending_messages_cache[chat_id]
-                                )
-                            )
-                            # 过滤掉窗口缓冲消息（频率分析只关注普通缓存）
-                            cached_messages_raw = [
-                                msg
-                                for msg in cached_messages_raw
-                                if not (
-                                    isinstance(msg, dict)
-                                    and msg.get("window_buffered", False)
-                                )
-                            ]
-                            for cached_msg in cached_messages_raw:
-                                if isinstance(cached_msg, dict):
-                                    try:
-                                        msg_obj = AstrBotMessage()
-                                        msg_obj.message_str = cached_msg.get(
-                                            "content", ""
-                                        )
-                                        msg_obj.platform_name = (
-                                            event.get_platform_name()
-                                        )
-                                        msg_obj.timestamp = cached_msg.get(
-                                            "message_timestamp"
-                                        ) or cached_msg.get("timestamp", time.time())
-                                        msg_obj.type = (
-                                            MessageType.GROUP_MESSAGE
-                                            if not event.is_private_chat()
-                                            else MessageType.FRIEND_MESSAGE
-                                        )
-                                        if not event.is_private_chat():
-                                            msg_obj.group_id = event.get_group_id()
-                                        msg_obj.self_id = event.get_self_id()
-                                        msg_obj.session_id = (
-                                            event.session_id
-                                            if hasattr(event, "session_id")
-                                            else chat_id
-                                        )
-                                        msg_obj.message_id = f"cached_{cached_msg.get('timestamp', time.time())}"
-                                        sender_id = cached_msg.get("sender_id", "")
-                                        sender_name = cached_msg.get(
-                                            "sender_name", "未知用户"
-                                        )
-                                        if sender_id:
-                                            msg_obj.sender = MessageMember(
-                                                user_id=sender_id, nickname=sender_name
-                                            )
-                                        cached_astrbot_messages_for_freq.append(msg_obj)
-                                    except Exception as e:
-                                        logger.warning(
-                                            f"[频率调整] 转换缓存消息失败: {e}"
-                                        )
-                                elif isinstance(cached_msg, AstrBotMessage):
-                                    cached_astrbot_messages_for_freq.append(cached_msg)
+                        cached_astrbot_messages_for_freq = ContextManager.cached_to_messages(
+                            self.cache_manager.get_regular_cached_messages(
+                                chat_id, current_message_id=self._get_message_id(event)
+                            ),
+                            event.get_platform_name(), event.is_private_chat(),
+                            chat_id, event.get_self_id(),
+                        )
 
-                        # 使用新的统一方法获取历史消息
                         recent_messages = (
                             await ContextManager.get_history_messages_with_fallback(
                                 event=event,
@@ -8429,7 +8478,7 @@ class ChatPlus(Star):
                             if hasattr(msg, "message_str"):
                                 content = msg.message_str[:100]
 
-                            recent_text_parts.append(f"{role}: {content}")
+                            recent_text_parts.append("{\n" + f"{role}: {content}" + "\n}")
 
                         recent_text = "\n".join(recent_text_parts)
 
@@ -8441,6 +8490,7 @@ class ChatPlus(Star):
                             recent_text,
                             self.decision_ai_provider_id,
                             analysis_timeout,
+                            fallback_provider_ids=self.decision_ai_fallback_provider_ids,
                         )
 
                         if decision:
@@ -8538,7 +8588,7 @@ class ChatPlus(Star):
                 return
 
             # 🆕 白名单检查：检查当前群聊是否允许戳一戳功能
-            if not self._is_poke_enabled_in_group(chat_id):
+            if not self._is_poke_enabled_in_group(raw_id(chat_id)):
                 if self.debug_mode:
                     logger.info(
                         f"[戳一戳] 群 {chat_id} 不在戳一戳白名单中，跳过戳一戳功能"
@@ -8563,6 +8613,8 @@ class ChatPlus(Star):
             # 延迟执行（模拟真人思考时间）
             if self.poke_after_reply_delay > 0:
                 await asyncio.sleep(self.poke_after_reply_delay)
+            if self._retired:
+                return
 
             # 确保事件类型正确
             if not isinstance(event, AiocqhttpMessageEvent):
@@ -8575,9 +8627,9 @@ class ChatPlus(Star):
                 payloads = {"user_id": int(user_id)}
                 # 添加群ID
                 if chat_id:
-                    payloads["group_id"] = int(chat_id)
+                    payloads["group_id"] = int(event.get_group_id())
 
-                await client.api.call_action("send_poke", **payloads)
+                await client.api.call_action("send_poke", self_id=onebot_account(event), **payloads)
 
                 if self.debug_mode:
                     logger.info(f"[戳一戳] ✅ 已戳一戳用户 {user_id} (群:{chat_id})")
@@ -8594,10 +8646,20 @@ class ChatPlus(Star):
                         chat_id,
                         fallback_name=event.get_sender_name() or "",
                     )
+                    # 🆕 解析被戳用户的群角色
+                    _poke_after_reply_role = ""
+                    if self.enable_group_role_display and chat_id and user_id:
+                        try:
+                            _poke_after_reply_role = await GroupRoleResolver.resolve_role(
+                                event, str(chat_id), str(user_id)
+                            )
+                        except Exception:
+                            pass
                     poke_event_text = MessageProcessor.build_persistent_poke_event_text(
                         {
                             "target_id": str(user_id),
                             "target_name": target_name,
+                            "target_group_role": _poke_after_reply_role,  # 🆕
                         },
                         perspective="assistant",
                     )
@@ -8626,7 +8688,7 @@ class ChatPlus(Star):
         """
         try:
             # 概率为0则不启用
-            if self.poke_reverse_on_poke_probability <= 0:
+            if self._retired or self.poke_reverse_on_poke_probability <= 0:
                 return False
 
             # 仅在群聊中执行（与回复后戳一戳一致的限制）
@@ -8636,7 +8698,7 @@ class ChatPlus(Star):
                 return False
 
             # 🆕 白名单检查：检查当前群聊是否允许戳一戳功能
-            if not self._is_poke_enabled_in_group(chat_id):
+            if not self._is_poke_enabled_in_group(raw_id(chat_id)):
                 if self.debug_mode:
                     logger.info(
                         f"【反戳】群 {chat_id} 不在戳一戳白名单中，跳过反戳功能"
@@ -8674,9 +8736,9 @@ class ChatPlus(Star):
                 client = event.bot
                 payloads = {"user_id": int(sender_id)}
                 if chat_id:
-                    payloads["group_id"] = int(chat_id)
+                    payloads["group_id"] = int(event.get_group_id())
 
-                await client.api.call_action("send_poke", **payloads)
+                await client.api.call_action("send_poke", self_id=onebot_account(event), **payloads)
                 if self.debug_mode:
                     logger.info(f"【反戳】✅ 已反戳用户 {sender_id} (群:{chat_id})")
                 else:
@@ -8707,6 +8769,8 @@ class ChatPlus(Star):
                             None,  # trigger_type
                             None,  # poke_info
                             persistent_poke_event_text=user_poke_text or "",
+                            include_environment_info=self.include_environment_info,
+                            group_role=str(poke_info.get("sender_group_role", "") or ""),
                         )
 
                         await ContextManager.save_user_message(
@@ -8743,10 +8807,15 @@ class ChatPlus(Star):
                         or event.get_sender_name()
                         or "",
                     )
+                    # 🆕 反戳目标的群角色（即原戳人者）
+                    _reverse_poke_role = str(
+                        poke_info.get("sender_group_role", "") or ""
+                    ).strip()
                     poke_event_text = MessageProcessor.build_persistent_poke_event_text(
                         {
                             "target_id": str(sender_id),
                             "target_name": target_name,
+                            "target_group_role": _reverse_poke_role,  # 🆕
                         },
                         perspective="assistant",
                     )
@@ -8895,6 +8964,12 @@ class ChatPlus(Star):
             if window is None:
                 return False  # 无活跃窗口，不拦截
             _current_window_token = window.get("token")
+            if (
+                window.get("closing") or window.get("force_complete")
+                or time.time() >= window["deadline"]
+                or window["extra_count"] + window.get("pending", 0) >= self._group_wait_window_max_extra
+            ):
+                return False
 
         # ---- 戳一戳分支（最简单，优先处理）----
         if poke_info_for_probability is not None:
@@ -8977,9 +9052,8 @@ class ChatPlus(Star):
                 for c in filtered_chain:
                     if isinstance(c, Plain):
                         text = self._coerce_component_text(c.text)
-                        if text:
-                            new_text_parts.append(text)
-                event.message_str = "".join(new_text_parts).strip()
+                        new_text_parts.append(text)
+                event.message_str = "".join(new_text_parts)
                 # 3. 关闭 at 标记，防止后续插件/平台当作@消息处理
                 event.is_at_or_wake_command = False
 
@@ -8992,7 +9066,7 @@ class ChatPlus(Star):
                 )
                 # 4. 判断剥离后是否有实际内容（文字或图片）
                 remaining_text = event.message_str
-                has_remaining_image = PlatformLTMHelper.has_image_in_message(event)
+                has_remaining_image = PlatformLTMHelper.has_nested_or_direct_image(event)
                 if (
                     is_only_ai_empty_at
                     and not remaining_text
@@ -9059,21 +9133,38 @@ class ChatPlus(Star):
                 return False
 
             if kw_mode in ("force_close", "immediate"):
+                # 吸收模式：先缓存关键词消息（关键词标记会被打掉），再结束窗口。
+                # 行为与 @消息（命中合并名单）在 force_close / immediate 模式下一致，
+                # 避免打断消息变成第二个独立处理管道与窗口批次产生并发竞争。
+                #
+                # 冗余保障：先标记 force_complete，防止下方缓存过程抛出异常时
+                # 窗口悬挂；缓存成功后 line 9640 / 9677 会再次确认（幂等，无副作用）。
                 async with self._group_wait_window_lock:
                     w = self._group_wait_windows.get(window_key)
                     if w:
                         w["force_complete"] = True
+                force_complete_after_buffer = True
+                count_after_buffer = False
                 if self.debug_mode:
                     logger.info(
                         f"[等待窗口] 用户{sender_id}在窗口期内发送关键词消息，"
-                        f"keyword_mode={kw_mode}，强制结束窗口，关键词消息走正常回复流程"
+                        f"keyword_mode={kw_mode}，缓存后结束窗口"
                     )
-                return False
+                # fall through 到下方普通消息缓存分支（与 intercept 相同路径）
 
-            # "intercept"（默认）→ fall through 到下方普通消息缓存分支
+            # "intercept"（默认）/ "force_close" / "immediate" → fall through 到下方普通消息缓存分支
 
         # ---- 普通消息（含 intercept 模式的关键词/@消息）：拦截并缓存 ----
-        # 处理逻辑与未通过概率过滤时的缓存路径完全一致
+        # 先在本窗口登记，再进行耗时操作。令牌作废或窗口清空后禁止写回。
+        async with self._group_wait_window_lock:
+            if self._group_wait_windows.get(window_key) is not window:
+                return True
+            window["pending"] = window.get("pending", 0) + 1
+            # Windows 同一时钟刻度内到达时间可能完全相同。用窗口序号还原先后次序。
+            arrival_seq = window.get("arrival_seq", 0) + 1
+            window["arrival_seq"] = arrival_seq
+            arrival = time.time()
+            window["deadline"] = arrival + self.group_wait_window_timeout_ms / 1000.0
         try:
             original_message_text = (
                 pre_intercept_raw_message
@@ -9083,11 +9174,17 @@ class ChatPlus(Star):
                 )
             )
 
-            # 让出控制权，让平台 LTM 有机会开始处理图片
+            # 让出控制权，让平台群聊上下文有机会开始处理图片
             await asyncio.sleep(0)
 
-            has_image = PlatformLTMHelper.has_image_in_message(event)
-            if has_image and self.probability_filter_cache_delay > 0:
+            has_image = PlatformLTMHelper.has_nested_or_direct_image(event)
+            image_at = effective_is_at_message or window.get("opener_at", False)
+            image_keyword = has_trigger_keyword or window.get("opener_keyword", False)
+            active_media = has_image and ImageHandler.applies_to_message(
+                self.enable_image_processing, self.image_to_text_scope, image_at, image_keyword
+            )
+            appended_urls = []
+            if has_image and not active_media and self.probability_filter_cache_delay > 0:
                 await asyncio.sleep(self.probability_filter_cache_delay / 1000.0)
 
             is_pure_image = PlatformLTMHelper.is_pure_image_message(event)
@@ -9095,7 +9192,16 @@ class ChatPlus(Star):
             should_cache = True
             success = False
 
-            if has_image:
+            if active_media:
+                # 同一用户在有效窗口追发的图沿用起始消息的触发范围，路径仅属于本轮。
+                should_cache, processed_text, appended_urls, success = (
+                    await self._process_group_images(
+                        event, image_at, image_keyword, window_append=True
+                    )
+                )
+                if pre_intercept_raw_message is not None and processed_text:
+                    processed_text = f"[At:{event.get_self_id()}]{processed_text}"
+            if has_image and not success:
                 # 尝试从平台获取图片描述
                 (
                     success,
@@ -9119,7 +9225,7 @@ class ChatPlus(Star):
                     cache_fallback_text = await self._try_cache_fallback_for_images(
                         event
                     )
-                    if cache_fallback_text:
+                    if cache_fallback_text is not None and cache_fallback_text != "":
                         processed_text = cache_fallback_text
                         success = (
                             True  # 标记图片信息已保留（影响后续 image_retained 判断）
@@ -9127,20 +9233,21 @@ class ChatPlus(Star):
                         logger.info(
                             f"💰 [省钱回退-等待窗口] 从缓存恢复图片描述: {cache_fallback_text[:80]}..."
                         )
-                    elif is_pure_image:
-                        should_cache = False  # 纯图片且无描述，丢弃
                     else:
-                        # 图文混合：过滤图片，保留文字
+                        # 平台/缓存都没有描述时，统一走缓存图片过滤逻辑：
+                        # 将图片降级为明确失败占位，只在结果真正为空字符串时丢弃。
                         should_cache, processed_text = (
                             MessageCleaner.process_cached_message_images(
                                 original_message_text
                             )
                         )
-            else:
+                        if self.debug_mode and not should_cache and is_pure_image:
+                            logger.info("  图片消息过滤后严格为空，不缓存")
+            elif not has_image:
                 processed_text = original_message_text
-                should_cache = bool(processed_text and processed_text.strip())
+                should_cache = processed_text is not None and processed_text != ""
 
-            if should_cache and processed_text:
+            if should_cache and processed_text is not None and processed_text != "":
                 # 只有当这条窗口内消息在“剥离 @AI + 图片描述获取/过滤”整条链路之后，
                 # 最终仍形成了可缓存的正文，才真正写入窗口缓存。
                 # 也就是说：不是看原始消息空不空，而是看经过窗口机制处理后的最终结果是否可缓存。
@@ -9164,19 +9271,33 @@ class ChatPlus(Star):
                     if self.debug_mode:
                         logger.info("  🎭 [等待窗口] 已为表情包消息添加标记")
 
+                window_has_at_all = bool(
+                    isinstance(original_mention_info, dict)
+                    and original_mention_info.get("has_at_all", False)
+                )
+                if not window_has_at_all:
+                    try:
+                        window_has_at_all = bool(
+                            event.get_extra("is_at_all_message", False)
+                        ) if hasattr(event, "get_extra") else False
+                    except Exception:
+                        window_has_at_all = False
+                if not window_has_at_all:
+                    try:
+                        window_has_at_all = self._is_at_all_message(event)
+                    except Exception:
+                        window_has_at_all = False
+
                 cached_message = {
                     "role": "user",
                     "content": processed_text,
-                    "timestamp": time.time(),
+                    "timestamp": arrival,
+                    "window_arrival_seq": arrival_seq,
                     "message_id": self._get_message_id(event),
+                    **ContextManager.cache_ids(event),
                     "sender_id": event.get_sender_id(),
                     "sender_name": event.get_sender_name(),
-                    "message_timestamp": (
-                        event.message_obj.timestamp
-                        if hasattr(event, "message_obj")
-                        and hasattr(event.message_obj, "timestamp")
-                        else None
-                    ),
+                    "message_timestamp": ContextManager._get_event_message_timestamp(event),
                     "mention_info": original_mention_info,
                     # 关键词标记"打掉"：窗口期内的消息统一按普通消息处理
                     "is_at_message": False,
@@ -9188,24 +9309,28 @@ class ChatPlus(Star):
                     "window_buffered": True,  # 标记为窗口缓冲消息，用于上下文分离
                     "gww_token": _current_window_token,  # 窗口令牌，用于区分不同窗口批次
                     "image_urls": [],
-                    "is_at_all_message": False,
+                    "is_at_all_message": window_has_at_all,
                     "is_empty_at": False,
+                    "group_id": str(event.get_group_id() or ""),
+                    "group_name": "",
+                    "group_role": "",
                 }
+                if self._group_wait_windows.get(window_key) is not window:
+                    return True
                 _cached_count = self.cache_manager.add_to_cache(
                     chat_id, cached_message, source="等待窗口"
                 )
 
                 async with self._group_wait_window_lock:
                     w = self._group_wait_windows.get(window_key)
-                    if w:
+                    if w is window:
                         # 仅当消息确实进入缓存（非空消息）时才计数
+                        if appended_urls and _cached_count > 0:
+                            window.setdefault("attachments", {})[cached_message["message_id"]] = list(appended_urls)
                         if count_after_buffer and _cached_count > 0:
                             w["extra_count"] += 1
                         if force_complete_after_buffer:
                             w["force_complete"] = True
-                        w["deadline"] = (
-                            time.time() + self.group_wait_window_timeout_ms / 1000.0
-                        )
                         if self.debug_mode:
                             _status_parts = []
                             if count_after_buffer:
@@ -9233,14 +9358,40 @@ class ChatPlus(Star):
                     logger.info(
                         f"[等待窗口] 消息不缓存（{reason}），也不计入窗口额外消息数"
                     )
+                async with self._group_wait_window_lock:
+                    w = self._group_wait_windows.get(window_key)
+                    if w is window:
+                        # 收到同一用户窗口内消息，即使剥离后没有可缓存正文，
+                        # 也刷新窗口寿命；它只是不占用数量额度、不进入缓存。
+                        if force_complete_after_buffer:
+                            w["force_complete"] = True
+                        if self.debug_mode:
+                            _status = "deadline重置"
+                            if force_complete_after_buffer:
+                                _status += ", force_complete=True"
+                            logger.info(
+                                f"[等待窗口] 用户{sender_id}: 消息未缓存，{_status}"
+                            )
 
+            if getattr(event, "is_at_or_wake_command", False):
+                event.call_llm = True
+                if self.debug_mode:
+                    logger.info(
+                        "[等待窗口] 已设置call_llm标记，防止平台默认LLM兜底处理被窗口缓存的唤醒消息"
+                    )
             return True
 
         except Exception as e:
             logger.warning(f"[等待窗口] 拦截消息时发生错误: {e}", exc_info=True)
             return False
+        finally:
+            # 只释放本轮持有的引用，新窗口不受影响；取消时也必须释放。
+            window["pending"] -= 1
 
-    async def _run_group_wait_window(self, chat_id: str, user_id: str) -> tuple:
+    async def _run_group_wait_window(
+        self, chat_id: str, user_id: str, *,
+        opener_at: bool = False, opener_keyword: bool = False, attachments=None,
+    ) -> tuple:
         """
         启动并运行群聊等待窗口（⏳ v1.2.0）。
 
@@ -9278,7 +9429,8 @@ class ChatPlus(Star):
                     return (0, 0)
                 active_count_for_log = active_count + 1
             else:
-                active_count_for_log = len(self._group_wait_windows)
+                # 重入、窗口满额或仍在识图时，不取代原窗口的附件和令牌。
+                return (0, 0)
 
             # 分配唯一令牌（无论新建还是接管，都重新发令牌）
             self._group_wait_window_counter += 1
@@ -9290,7 +9442,12 @@ class ChatPlus(Star):
                 "deadline": time.time() + timeout_sec,
                 "force_complete": False,
                 "token": my_token,
+                "pending": 0,
+                "opener_at": opener_at,
+                "opener_keyword": opener_keyword,
+                "attachments": attachments if attachments is not None else {},
             }
+            self._group_wait_window_chats.add(chat_id)
 
         logger.info(
             f"[等待窗口] 为用户{user_id}创建窗口（超时={self.group_wait_window_timeout_ms}ms，"
@@ -9304,6 +9461,8 @@ class ChatPlus(Star):
         try:
             while True:
                 await asyncio.sleep(_POLL_INTERVAL)
+                if self._retired:
+                    break
                 async with self._group_wait_window_lock:
                     w = self._group_wait_windows.get(window_key)
                     if w is None:
@@ -9318,6 +9477,11 @@ class ChatPlus(Star):
                             0,
                             0,
                         )  # 直接 return，跳过 finally 的清理（令牌失效，不计数）
+                    expired = time.time() >= w["deadline"]
+                    if expired or w.get("force_complete") or w["extra_count"] >= self._group_wait_window_max_extra:
+                        w["closing"] = True
+                    if w.get("pending"):
+                        continue
                     if w.get("force_complete"):
                         logger.info(
                             f"[等待窗口] 用户{user_id}：收到强制结束信号，提前结束等待"
@@ -9342,8 +9506,244 @@ class ChatPlus(Star):
                 if w is not None and w.get("token") == my_token:
                     _extra_count = w["extra_count"]  # 🔧 在清理前捕获最终计数
                     self._group_wait_windows.pop(window_key, None)
+                # 同 chat 无剩余活跃窗口时，移除并发保护标记
+                remaining = any(
+                    k[0] == chat_id for k in self._group_wait_windows
+                )
+                if not remaining:
+                    self._group_wait_window_chats.discard(chat_id)
 
         return (_extra_count, my_token)
+
+    def _get_merged_window_messages(
+        self,
+        chat_id: str,
+        own_sender_id: str,
+        own_token: int,
+        *,
+        base_messages: list = None,
+        merge_group_id: str = "",
+    ) -> list:
+        """
+        获取合并后的窗口缓冲消息：基础消息 + 同chat其他活跃窗口的消息。
+
+        合并仅在 Smart 并发模式下生效，且只有同 chat 存在 ≥2 个活跃窗口
+        （含自身）时才实际执行跨窗口收集。非 Smart 模式或仅自身一个窗口时，
+        退化为精确的单窗口获取（等价于 get_window_buffered_messages）。
+
+        仅用于构建 AI 上下文（扩大跨窗口视野），不改变任何窗口状态。
+        精确操作（convert / save / cleanup）仍使用 cache_manager 的
+        get_window_buffered_messages 按 sender_id + token 精确限定范围。
+
+        Args:
+            chat_id: 会话ID
+            own_sender_id: 当前用户ID（base_messages 为 None 时用于查找自己的窗口消息）
+            own_token: 当前窗口令牌（base_messages 为 None 时用于精确匹配）
+            base_messages: 可选的基础消息列表。
+                用于 Smart 并发模式传入 smart_batch_messages 等场景。
+                为 None 时自动从缓存按 own_sender_id + own_token 获取。
+
+        Returns:
+            窗口缓冲消息列表（Smart模式合并多窗口 或 普通模式仅自身窗口），
+            按时间排序，已去重
+        """
+        all_msgs: list = []
+        seen_ids: set = set()
+
+        def _add_msgs(msgs):
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                mid = m.get("message_id")
+                if mid and mid in seen_ids:
+                    continue
+                if mid:
+                    seen_ids.add(mid)
+                all_msgs.append(m)
+
+        merge_group_id = str(merge_group_id or "").strip()
+
+        # ── 1. 基础消息：Smart融合组 / 显式传入 / 自己的窗口消息 ──
+        if merge_group_id:
+            group_msgs = self.cache_manager.get_window_buffered_messages(
+                chat_id, merge_group_id=merge_group_id
+            )
+            _add_msgs(group_msgs)
+            _base_label = "Smart融合窗口"
+            _base_count = len(group_msgs)
+        elif base_messages is not None:
+            _base_label = "Smart批次"
+            _base_count = 0
+        elif own_token > 0:
+            _base_label = "自身窗口"
+            _base_count = 0
+        else:
+            _base_label = "无窗口"
+            _base_count = 0
+
+        if base_messages is not None:
+            _add_msgs(base_messages)
+            _base_label = (
+                f"{_base_label}+Smart批次" if merge_group_id else "Smart批次"
+            )
+            _base_count += len(base_messages)
+        elif not merge_group_id and own_token > 0:
+            own_msgs = self.cache_manager.get_window_buffered_messages(
+                chat_id, sender_id=own_sender_id, token=own_token
+            )
+            _add_msgs(own_msgs)
+            _base_label = "自身窗口"
+            _base_count = len(own_msgs)
+
+        # ── 2. 跨窗口合并（仅 Smart 模式 + GWW 启用时生效） ──
+        _merge_enabled = (
+            self.concurrent_mode == "smart"
+            and self.enable_group_wait_window
+        )
+        _other_collected = 0
+        _other_window_count = 0
+
+        if _merge_enabled and not merge_group_id:
+            try:
+                # 先拍快照再遍历，避免并发修改 dict 导致 RuntimeError
+                _windows_snapshot = list(self._group_wait_windows.items())
+                _other_windows: list = []
+                for (w_chat_id, w_user_id), w_info in _windows_snapshot:
+                    if w_chat_id != chat_id:
+                        continue
+                    if w_user_id == own_sender_id:
+                        continue
+                    _other_windows.append((w_user_id, w_info.get("token", 0)))
+
+                _other_window_count = len(_other_windows)
+
+                # 仅当存在其他活跃窗口时才执行合并收集
+                if _other_window_count > 0:
+                    for _w_user_id, _w_token in _other_windows:
+                        if not _w_token:
+                            continue
+                        try:
+                            other_msgs = self.cache_manager.get_window_buffered_messages(
+                                chat_id, sender_id=_w_user_id, token=_w_token
+                            )
+                            _before = len(all_msgs)
+                            _add_msgs(other_msgs)
+                            _collected = len(all_msgs) - _before
+                            if _collected > 0:
+                                _other_collected += _collected
+                                if self.debug_mode:
+                                    logger.info(
+                                        f"[合并窗口视图] 从用户 {_w_user_id} 的窗口"
+                                        f"（token={_w_token}）收集 {_collected} 条消息"
+                                    )
+                        except Exception as _per_window_err:
+                            logger.warning(
+                                f"[合并窗口视图] 收集用户 {_w_user_id} 窗口消息失败"
+                                f"（跳过该窗口继续）: {_per_window_err}"
+                            )
+            except Exception as e:
+                logger.warning(
+                    f"[合并窗口视图] 跨窗口收集异常"
+                    f"（降级：仅使用基础消息，chat={chat_id}）: {e}"
+                )
+                _other_window_count = 0
+                _other_collected = 0
+
+        # ── 3. 按时间排序 ──
+        if len(all_msgs) > 1:
+            all_msgs.sort(
+                key=lambda m: m.get("message_timestamp") or m.get("timestamp", 0)
+            )
+
+        # ── 4. 汇总日志 ──
+        _total = len(all_msgs)
+        if _other_window_count > 0 and _other_collected > 0:
+            logger.info(
+                f"🔀 [合并窗口视图] Smart模式 + GWW跨窗口合并：共 {_total} 条"
+                f"（{_base_label} {_base_count} 条"
+                f" + {_other_window_count} 个其他窗口 {_other_collected} 条）"
+                f"，chat={chat_id}"
+            )
+        elif _merge_enabled and _other_window_count == 0:
+            if self.debug_mode:
+                logger.info(
+                    f"[合并窗口视图] Smart模式但同chat无其他活跃窗口，"
+                    f"仅使用 {_base_label} {_total} 条，chat={chat_id}"
+                )
+        elif not _merge_enabled:
+            if self.debug_mode and _total > 0:
+                logger.info(
+                    f"[合并窗口视图] 非Smart模式，使用精确单窗口视图"
+                    f"（{_base_label} {_total} 条），chat={chat_id}"
+                )
+
+        return all_msgs
+
+    def _get_smart_merge_group_id(self, cached_msg: dict | None) -> str:
+        if not isinstance(cached_msg, dict):
+            return ""
+        return str(cached_msg.get("gww_merge_group_id", "") or "").strip()
+
+    def _mark_smart_window_merge_group(
+        self,
+        chat_id: str,
+        anchor_cache: dict | None,
+        smart_batch_messages: list,
+        processing_id: str,
+    ) -> str:
+        """
+        给 Smart 同批涉及的 GWW 窗口打轻量融合标记。
+
+        原始 gww_token 不变；只有显式带 merge_group_id 的后续读/存/清理才跨窗口。
+        """
+        try:
+            window_refs = []
+
+            def _collect_ref(msg: dict | None) -> None:
+                if not isinstance(msg, dict):
+                    return
+                sender_id = str(
+                    msg.get("gww_reply_sender_id")
+                    or msg.get("sender_id")
+                    or ""
+                )
+                try:
+                    token = int(msg.get("gww_reply_token") or 0)
+                except Exception:
+                    token = 0
+                if sender_id and token > 0:
+                    window_refs.append({"sender_id": sender_id, "token": token})
+
+            _collect_ref(anchor_cache)
+            for _msg in smart_batch_messages or []:
+                _collect_ref(_msg)
+
+            if not window_refs:
+                return ""
+
+            merge_group_id = f"smart_gww_{processing_id}"
+            marked_count = self.cache_manager.mark_window_buffered_merge_group(
+                chat_id,
+                merge_group_id,
+                window_refs,
+            )
+            if marked_count <= 0:
+                return ""
+
+            if isinstance(anchor_cache, dict):
+                anchor_cache["gww_merge_group_id"] = merge_group_id
+            for _msg in smart_batch_messages or []:
+                if isinstance(_msg, dict):
+                    _msg["gww_merge_group_id"] = merge_group_id
+
+            logger.info(
+                f"🔀 [Smart窗口融合] 已建立融合组 {merge_group_id}，"
+                f"关联 {len(window_refs)} 个窗口批次，标记 {marked_count} 条窗口消息"
+            )
+            return merge_group_id
+        except Exception as e:
+            logger.warning(f"[Smart窗口融合] 标记融合组失败，降级为原窗口逻辑: {e}")
+            return ""
 
     async def _process_message(self, event: AstrMessageEvent):
         """
@@ -9407,7 +9807,6 @@ class ChatPlus(Star):
                     # 主动对话已激活，可以进行检测
                     last_proactive_time = state.get("last_proactive_time", 0)
                     current_time = time.time()
-                    outcome_recorded = state.get("proactive_outcome_recorded", False)
 
                     # 🔒 检查是否在临时提升期内（用于追踪多人回复）
                     boost_duration = self.proactive_temp_boost_duration
@@ -9520,17 +9919,28 @@ class ChatPlus(Star):
                         str(_poke_info_inner.get("sender_name", "") or "").strip()
                         or "未知用户"
                     )
+                    _srole = str(_poke_info_inner.get("sender_group_role", "") or "").strip()
                     _tid = str(_poke_info_inner.get("target_id", "") or "")
                     _tname = (
                         str(_poke_info_inner.get("target_name", "") or "").strip()
                         or "未知用户"
                     )
+                    _trole = str(_poke_info_inner.get("target_group_role", "") or "").strip()
                     if _is_pb:
+                        _sname_display = f"{_sname}(ID:{_sid})"
+                        if _srole:
+                            _sname_display += f"[{_srole}]"
                         poke_notice_text = (
-                            f"[戳一戳提示]有人在戳你，戳你的人是{_sname}(ID:{_sid})"
+                            f"[戳一戳提示]有人在戳你，戳你的人是{_sname_display}"
                         )
                     else:
-                        poke_notice_text = f"[戳一戳提示]这是一个戳一戳消息，但不是戳你的，是{_sname}(ID:{_sid})在戳{_tname}(ID:{_tid})"
+                        _sname_display = f"{_sname}(ID:{_sid})"
+                        if _srole:
+                            _sname_display += f"[{_srole}]"
+                        _tname_display = f"{_tname}(ID:{_tid})"
+                        if _trole:
+                            _tname_display += f"[{_trole}]"
+                        poke_notice_text = f"[戳一戳提示]这是一个戳一戳消息，但不是戳你的，是{_sname_display}在戳{_tname_display}"
                 except Exception as _poke_notice_err:
                     if self.debug_mode:
                         logger.info(
@@ -9621,7 +10031,7 @@ class ChatPlus(Star):
         )
         if not should_process:
             # 🆕 未通过概率筛选时，也进行简化的消息缓存（避免上下文断裂）
-            # 🆕 v1.2.0: 尝试从平台 LTM 获取图片描述，充分利用平台的图片理解功能
+            # 🆕 v1.2.0: 尝试从平台群聊上下文获取图片描述，充分利用平台的图片理解功能
             try:
                 if self.debug_mode:
                     logger.info(
@@ -9633,11 +10043,11 @@ class ChatPlus(Star):
                     event, self_id=str(event.get_self_id())
                 )
 
-                # 🔧 v1.2.0: 先让出控制权，让平台 LTM 有机会开始处理消息
-                # 这是关键！asyncio.sleep(0) 会让出事件循环控制权，让其他协程（如平台 LTM）有机会执行
+                # 🔧 v1.2.0: 先让出控制权，让平台群聊上下文有机会开始处理消息
+                # 这是关键！asyncio.sleep(0) 会让出事件循环控制权，让其他协程有机会执行
                 await asyncio.sleep(0)
 
-                # 检测图片，如果有图片则额外延迟，等待平台 LTM 处理
+                # 检测图片，如果有图片则额外延迟，等待平台群聊上下文处理
                 has_image = PlatformLTMHelper.has_image_in_message(event)
                 if has_image:
                     # 🔧 对于图片消息，使用配置的延迟时间
@@ -9654,7 +10064,7 @@ class ChatPlus(Star):
                 success = False  # 🔧 初始化 success 变量，用于后续日志判断
 
                 if has_image:
-                    # 消息包含图片，尝试从平台 LTM 获取图片描述
+                    # 消息包含图片，尝试从平台群聊上下文获取图片描述
                     # 🔧 v1.2.0: 使用异步版本，支持智能等待平台处理完成，传递用户配置参数
                     (
                         success,
@@ -9684,34 +10094,36 @@ class ChatPlus(Star):
                         cache_fallback_text = await self._try_cache_fallback_for_images(
                             event
                         )
-                        if cache_fallback_text:
+                        if (
+                            cache_fallback_text is not None
+                            and cache_fallback_text != ""
+                        ):
                             processed_text = cache_fallback_text
                             success = True  # 标记图片信息已保留
                             logger.info(
                                 f"💰 [省钱回退-概率过滤] 从缓存恢复图片描述: {cache_fallback_text[:80]}..."
                             )
-                        elif is_pure_image:
-                            # 纯图片消息且平台未处理，丢弃
-                            should_cache = False
-                            if self.debug_mode:
-                                logger.info("  纯图片消息且平台未处理图片描述，不缓存")
                         else:
-                            # 图文混合消息，过滤图片只保留文字
+                            # 平台/缓存都没有描述时，统一走缓存图片过滤逻辑：
+                            # 将图片降级为明确失败占位，只在结果真正为空字符串时丢弃。
                             should_cache, processed_text = (
                                 MessageCleaner.process_cached_message_images(
                                     original_message_text
                                 )
                             )
                             if self.debug_mode:
-                                logger.info(
-                                    f"  图文混合消息，过滤图片后: {processed_text[:80] if processed_text else '(空)'}"
-                                )
+                                if not should_cache and is_pure_image:
+                                    logger.info("  图片消息过滤后严格为空，不缓存")
+                                else:
+                                    logger.info(
+                                        f"  图片过滤后: {processed_text[:80] if processed_text else '(空)'}"
+                                    )
                 else:
                     # 不包含图片，直接使用原始文本
                     processed_text = original_message_text
-                    should_cache = bool(processed_text and processed_text.strip())
+                    should_cache = processed_text is not None and processed_text != ""
 
-                if should_cache and processed_text:  # 只缓存非空且非纯图片的消息
+                if should_cache and processed_text is not None and processed_text != "":
                     # 🆕 v1.2.0: 表情包标记注入（概率过滤缓存路径）
                     # 只有图片信息确实保留在消息中时才添加标记
                     # success=True: 平台成功处理图片，图片描述已在processed_text中
@@ -9743,12 +10155,10 @@ class ChatPlus(Star):
                         "content": processed_text,  # 使用处理后的消息（可能包含平台图片描述）
                         "timestamp": time.time(),
                         "message_id": self._get_message_id(event),
+                        **ContextManager.cache_ids(event),
                         "sender_id": event.get_sender_id(),
                         "sender_name": event.get_sender_name(),
-                        "message_timestamp": event.message_obj.timestamp
-                        if hasattr(event, "message_obj")
-                        and hasattr(event.message_obj, "timestamp")
-                        else None,
+                        "message_timestamp": ContextManager._get_event_message_timestamp(event),
                         "mention_info": mention_info,
                         "is_at_message": is_at_message,
                         "has_trigger_keyword": has_trigger_keyword,
@@ -9758,6 +10168,9 @@ class ChatPlus(Star):
                         "probability_filtered": True,  # 标记为概率筛查过滤的消息
                         "image_urls": [],  # 🔧 概率过滤时，图片已转为文字或被过滤，不保留URL
                         "is_empty_at": False,
+                        "group_id": str(event.get_group_id() or ""),
+                        "group_name": "",
+                        "group_role": "",
                     }
                     if persistent_poke_event_text:
                         logger.info(
@@ -9780,7 +10193,7 @@ class ChatPlus(Star):
                 else:
                     if self.debug_mode:
                         if not should_cache:
-                            logger.info("  消息为纯图片，不缓存")
+                            logger.info("  消息过滤后严格为空，不缓存")
                         else:
                             logger.info("  处理后的消息为空，跳过缓存")
 
@@ -9788,10 +10201,24 @@ class ChatPlus(Star):
                 logger.warning(f"[概率过滤-缓存] 缓存消息失败: {e}")
 
             # 未通过概率筛选，返回（不继续处理）
+            if getattr(event, "is_at_or_wake_command", False):
+                event.call_llm = True
+                if self.debug_mode:
+                    logger.info(
+                        "【步骤3-缓存】已设置call_llm标记，防止平台默认LLM兜底处理概率过滤消息"
+                    )
             return
+
+        # 从这里开始，这条消息已经明确进入普通回复候选流程：
+        # 可能马上开等待窗口、进入图片处理、读空气判断，或因 @/关键词跳过概率直接回复。
+        # 在正式写入 processing_sessions 之前，先用轻量意图标记挡住主动对话插入。
+        processing_id = self._get_processing_id(event)
+        async with self.concurrent_lock:
+            self._normal_flow_intent_sessions[processing_id] = chat_id
 
         # 🆕 v1.2.0: 群聊等待窗口激活
         # 根据消息类型和对应的窗口行为模式，判断是否允许开启窗口
+        _gww_attachments = {}
         _gww_extra_count = 0  # 🔧 等待窗口收集的额外消息数（用于注意力机制补偿）
         _gww_window_token = 0  # 🔧 窗口令牌（0=无窗口），用于决策AI不回复时精确转换
         _gww_can_open = True  # 默认允许开启窗口
@@ -9830,10 +10257,11 @@ class ChatPlus(Star):
                 platform_name,
                 mention_info=mention_info,
             )
-            if _gww_recheck:
+            if _gww_recheck or self._retired:
                 return
             _gww_extra_count, _gww_window_token = await self._run_group_wait_window(
-                chat_id, _gww_sender_id
+                chat_id, _gww_sender_id, opener_at=is_at_message,
+                opener_keyword=has_trigger_keyword, attachments=_gww_attachments,
             )
 
         # 步骤3.5: 检测@提及信息（在图片处理之前，避免不必要的开销）
@@ -9841,6 +10269,9 @@ class ChatPlus(Star):
 
         # 步骤3.6: 使用之前检测的戳一戳信息（避免重复检测）
         # 提取内嵌的poke_info用于后续处理
+        # 热重载后旧窗口的群聊策略已不再有效，不能再反戳或组装请求。
+        if not self._is_enabled(event):
+            return
         poke_info = (
             poke_info_for_probability.get("poke_info")
             if poke_info_for_probability
@@ -9882,8 +10313,9 @@ class ChatPlus(Star):
             is_emoji_message=is_emoji_message,
             is_at_all_message=is_at_all_message,
             persistent_poke_event_text=persistent_poke_event_text,
+            wait_window_token=_gww_window_token,
         )
-        if not result[0]:  # should_continue为False
+        if self._retired or not result[0]:  # should_continue为False
             return
 
         (
@@ -9922,44 +10354,110 @@ class ChatPlus(Star):
                 "",
                 is_at_all_message=is_at_all_message,
                 persistent_poke_event_text=persistent_poke_event_text,
+                poke_trace_text=cached_message_data.get("poke_trace_text", "")
+                if isinstance(cached_message_data, dict)
+                else "",
+                include_environment_info=self.include_environment_info,
+                group_role=cached_message_data.get("group_role", "")
+                if isinstance(cached_message_data, dict)
+                else "",
             )
             return _current_message
 
         current_message_for_ai = _build_current_message_for_ai(message_text)
 
-        merged_image_urls = image_urls or []
-        try:
-            if (
-                self.enable_image_processing
-                and not self.image_to_text_provider_id
-                and chat_id in self.pending_messages_cache
-            ):
-                for _cached in self.pending_messages_cache[chat_id]:
-                    if isinstance(_cached, dict):
-                        _urls = _cached.get("image_urls") or []
-                        if _urls:
-                            merged_image_urls.extend(_urls)
-
-                if merged_image_urls:
-                    _seen_urls = set()
-                    _dedup_urls = []
-                    for _u in merged_image_urls:
-                        if _u and _u not in _seen_urls:
-                            _seen_urls.add(_u)
-                            _dedup_urls.append(_u)
-                    merged_image_urls = _dedup_urls
-        except Exception as e:
-            logger.warning(f"[图片缓存] 合并图片URL失败: {e}")
+        # 仅传递当前消息及确实加入本窗口的附件，不扫描全群的普通缓存。
+        merged_image_urls = list(image_urls or [])
+        merged_image_urls.extend(ImageHandler.window_image_urls(
+            self.cache_manager, chat_id, event.get_sender_id(), _gww_window_token, _gww_attachments,
+        ))
 
         # 🔧 修复并发竞争：在AI决策判断之前就提取缓存副本
         # 避免在决策AI判断期间（可能耗时6-8秒），缓存被其他并发消息清空
         # 🆕 v1.2.0: 使用 cached_message_data 作为当前消息的缓存副本
         current_message_cache = cached_message_data
+        if isinstance(current_message_cache, dict) and _gww_window_token > 0:
+            current_message_cache["gww_reply_token"] = _gww_window_token
+            current_message_cache["gww_reply_sender_id"] = str(event.get_sender_id())
         processing_id = self._get_processing_id(event)
         source_event_id = self._build_source_event_id(event)
         arrival_seq, arrival_monotonic = self._ensure_arrival_metadata(event)
         early_message_id = processing_id
 
+        # 主动对话 / 冷群转正占用会话时，普通回复先等它们完成。
+        # 这里放在 Smart claim 和读空气 AI 之前，避免用尚未落库的主动回复做过时决策。
+        _external_flow_waited_before_decision = False
+        for _flow_wait_idx in range(max(1, self.concurrent_wait_max_loops)):
+            if self._retired:
+                return
+            async with self.concurrent_lock:
+                _flow_owner = self._chat_flow_owners.get(chat_id)
+                _proactive_busy = chat_id in self.proactive_processing_sessions
+
+            if not _flow_owner and not _proactive_busy:
+                break
+
+            _external_flow_waited_before_decision = True
+            if _flow_wait_idx == 0:
+                _owner_name = (
+                    _flow_owner.get("owner", "unknown")
+                    if isinstance(_flow_owner, dict)
+                    else "proactive"
+                )
+                logger.info(
+                    f"🔒 [并发保护] 会话 {chat_id} 正被 {_owner_name} 占用，"
+                    f"普通回复等待完成（最多 {self.concurrent_wait_max_loops} 次，"
+                    f"每次 {self.concurrent_wait_interval} 秒）..."
+                )
+
+            await asyncio.sleep(self.concurrent_wait_interval)
+
+            if self.debug_mode:
+                logger.info(
+                    f"  [并发保护] 普通回复等待外部会话流 "
+                    f"{_flow_wait_idx + 1}/{self.concurrent_wait_max_loops}"
+                )
+        else:
+            if cached_message_data:
+                _flow_fallback_cache = dict(cached_message_data)
+                _flow_fallback_cache.pop("gww_merge_group_id", None)
+                self.cache_manager.add_to_cache(
+                    chat_id,
+                    _flow_fallback_cache,
+                    source="并发保护-会话占用回退",
+                )
+                if _gww_window_token > 0:
+                    try:
+                        converted_count = self.cache_manager.convert_window_buffered_to_regular(
+                            chat_id,
+                            str(event.get_sender_id()),
+                            token=_gww_window_token,
+                            merge_group_id=self._get_smart_merge_group_id(
+                                current_message_cache
+                            ),
+                        )
+                        if converted_count > 0:
+                            logger.info(
+                                f"📦 [并发保护] 已将同窗口 {converted_count} 条窗口缓冲消息转为普通缓存，"
+                                "保留原始时间戳等待后续转正"
+                            )
+                    except Exception as _gww_convert_err:
+                        logger.warning(
+                            f"[并发保护] 转换窗口缓冲消息失败（降级：保留窗口缓存）: {_gww_convert_err}"
+                        )
+                logger.warning(
+                    f"⚠️ [并发保护] 会话 {chat_id} 被主动/转正流程占用超时，"
+                    "当前消息已回退为普通缓存，等待后续转正"
+                )
+            else:
+                logger.warning(
+                    f"⚠️ [并发保护] 会话 {chat_id} 被主动/转正流程占用超时，"
+                    "当前消息无可缓存副本，跳过本次普通回复"
+                )
+            event.call_llm = True
+            return
+
+        _smart_wait_expired = False
         if self.concurrent_mode == "smart":
             await SmartConcurrentManager.register_arrival(
                 chat_id=chat_id,
@@ -9974,8 +10472,12 @@ class ChatPlus(Star):
                 _smart_content = MessageCleaner.clean_message(message_text or "")
             except Exception:
                 _smart_content = message_text or ""
-            _smart_cached = dict(cached_message_data)
+            if _smart_content == "":
+                _smart_content = message_text or ""
+            _smart_cached = dict(current_message_cache or cached_message_data)
+            _smart_cached["_batch_images"] = list(merged_image_urls)
             _is_forced = is_at_message or has_trigger_keyword
+            _can_merge_forced = bool(is_at_message)
             await SmartConcurrentManager.attach_payload(
                 chat_id=chat_id,
                 processing_id=processing_id,
@@ -9984,16 +10486,25 @@ class ChatPlus(Star):
                 sender_id=str(event.get_sender_id()),
                 cached_data=_smart_cached,
                 is_forced=_is_forced,
+                can_be_merged_when_forced=_can_merge_forced,
             )
             if self.debug_mode:
+                if _can_merge_forced:
+                    _smart_forced_desc = "是，可作为@AI追加消息被吸收"
+                elif _is_forced:
+                    _smart_forced_desc = "是，作为边界消息"
+                else:
+                    _smart_forced_desc = "否，可被更早消息吸收"
                 logger.info(
                     f"🔀 [Smart并发] 消息 {processing_id[:20]}... 已挂载批处理载荷"
-                    f"（强制触发={'是，作为边界消息' if _is_forced else '否，可被更早消息吸收'}）"
+                    f"（强制触发={_smart_forced_desc}）"
                 )
 
             # Smart 模式下先按 arrival_seq 等待更早消息，确保只有 anchor 进入 AI 决策
             smart_claim = None
             for smart_wait_idx in range(max(1, self.concurrent_wait_max_loops)):
+                if self._retired:
+                    return
                 if await SmartConcurrentManager.is_consumed(processing_id):
                     anchor_processing_id = await SmartConcurrentManager.get_consumer(
                         processing_id
@@ -10054,18 +10565,72 @@ class ChatPlus(Star):
                             _sm_cache_entry = dict(_sm.get("cached_data") or {})
                             if not _sm_cache_entry:
                                 continue
+                            # 只有真正被本批次吸收的消息才贡献图片，不写入普通缓存。
+                            merged_image_urls.extend(_sm_cache_entry.pop("_batch_images", ()))
                             _sm_cache_entry["window_buffered"] = True
                             _sm_cache_entry["smart_merged"] = True
                             _sm_cache_entry["smart_batch_dynamic_hint"] = True
                             smart_window_messages.append(_sm_cache_entry)
                         if smart_window_messages:
+                            self._mark_smart_window_merge_group(
+                                chat_id,
+                                current_message_cache,
+                                smart_window_messages,
+                                processing_id,
+                            )
                             self._smart_batch_snapshots[processing_id] = [
                                 copy.deepcopy(_msg) for _msg in smart_window_messages
                             ]
                     break
             else:
+                _smart_wait_expired = True
+
+        # Smart 的 pending 会在认领批次时删除，不能用它代表生成、工具或打字已经结束。
+        # 队列在群消息入口登记，到发送和历史写入结束才释放。等待期间仍允许合批。
+        budget = self.concurrent_wait_max_loops * self.concurrent_wait_interval
+        allowed, contended = await self._reply_order.wait(
+            chat_id, processing_id, 0.0 if _smart_wait_expired else budget
+        )
+        if self._retired:
+            return
+        if self.concurrent_mode == "smart" and await SmartConcurrentManager.is_consumed(processing_id):
+            event.call_llm = True
+            return
+        if not allowed:
+            self._cache_busy_turn(event, chat_id, processing_id, cached_message_data, _gww_window_token)
+            return
+        _external_flow_waited_before_decision |= contended
+        if _external_flow_waited_before_decision and history_messages is not None:
+            try:
+                _refreshed_history = await self._refresh_history_after_wait(
+                    event, chat_id, history_messages, self.max_context_messages
+                )
+                if _refreshed_history is not None:
+                    history_messages = _refreshed_history
+                    formatted_context = await ContextManager.format_context_for_ai(
+                        history_messages,
+                        current_message_for_ai,
+                        event.get_self_id(),
+                        include_timestamp=self.include_timestamp,
+                        include_sender_info=self.include_sender_info,
+                        window_buffered_messages=self._get_merged_window_messages(
+                            chat_id,
+                            str(event.get_sender_id()),
+                            _gww_window_token,
+                            merge_group_id=self._get_smart_merge_group_id(
+                                current_message_cache
+                            ),
+                        ),
+                        poke_notice=poke_notice_text,
+                    )
+                    if self.debug_mode:
+                        logger.info(
+                            f"🔄 [并发保护] 外部会话流结束后已刷新读空气上下文，"
+                            f"历史消息: {len(history_messages)} 条"
+                        )
+            except Exception as _flow_refresh_err:
                 logger.warning(
-                    f"⚠️ [Smart并发] 消息 {processing_id[:20]}... 在决策前等待更早消息超时，按当前单条消息继续"
+                    f"🔄 [并发保护] 外部会话流结束后刷新上下文失败，使用原上下文: {_flow_refresh_err}"
                 )
 
         try:
@@ -10121,13 +10686,44 @@ class ChatPlus(Star):
                             event.get_self_id(),
                             include_timestamp=self.include_timestamp,
                             include_sender_info=self.include_sender_info,
-                            window_buffered_messages=smart_batch_messages,
+                            window_buffered_messages=self._get_merged_window_messages(
+                                chat_id,
+                                str(event.get_sender_id()),
+                                _gww_window_token,
+                                base_messages=smart_batch_messages,
+                                merge_group_id=self._get_smart_merge_group_id(
+                                    current_message_cache
+                                ),
+                            ),
                             poke_notice=poke_notice_text,
                         )
                     except Exception as smart_ctx_err:
                         logger.warning(
                             f"[Smart并发] 决策阶段重建批次上下文失败，回退原上下文: {smart_ctx_err}"
                         )
+                    # 🆕 为决策AI注入Smart批次感知提示，让读空气AI知道这是合并批次
+                    if self._should_enable_smart_batch_hint(smart_batch_messages):
+                        try:
+                            smart_batch_summary = self._summarize_smart_batch_messages(
+                                smart_batch_messages,
+                                anchor_sender_id=event.get_sender_id(),
+                            )
+                            smart_decision_hint = self._build_smart_batch_decision_hint(
+                                event, smart_batch_summary
+                            )
+                            if smart_decision_hint:
+                                decision_context = smart_decision_hint + decision_context
+                                if self.debug_mode:
+                                    logger.info(
+                                        f"[Smart并发] 已为决策AI注入批次提示，"
+                                        f"涉及 {smart_batch_summary.get('total_messages', 0)} 条追加消息"
+                                    )
+                        except Exception as smart_decision_hint_err:
+                            logger.warning(
+                                f"[Smart并发] 生成决策阶段批次提示失败，降级忽略: {smart_decision_hint_err}"
+                            )
+            if self._retired:
+                return
             should_reply = await self._check_ai_decision(
                 event,
                 decision_context,
@@ -10139,6 +10735,8 @@ class ChatPlus(Star):
                 pending_cooldown_context=pending_cooldown_context,
             )
 
+        if self._retired:
+            return
         if not should_reply:
             try:
                 _pending_chat_key = ProbabilityManager.get_chat_key(
@@ -10212,8 +10810,10 @@ class ChatPlus(Star):
             # 🆕 v1.2.0: AI决策判定不通过时，才将消息添加到缓存
             # 这样可以避免需要正常处理的消息被错误缓存
             if cached_message_data:
+                _current_fallback_cache = dict(cached_message_data)
+                _current_fallback_cache.pop("gww_merge_group_id", None)
                 self.cache_manager.add_to_cache(
-                    chat_id, cached_message_data, source="AI决策过滤"
+                    chat_id, _current_fallback_cache, source="AI决策过滤"
                 )
                 logger.info("📦 决策AI判断: 不回复此消息，已缓存消息，等待后续转正")
             else:
@@ -10228,6 +10828,7 @@ class ChatPlus(Star):
                     _fallback_cache = dict(_smart_msg)
                     _fallback_cache.pop("window_buffered", None)
                     _fallback_cache.pop("smart_batch_dynamic_hint", None)
+                    _fallback_cache.pop("gww_merge_group_id", None)
                     self.cache_manager.add_to_cache(
                         chat_id, _fallback_cache, source="AI决策过滤-smart-batch"
                     )
@@ -10239,7 +10840,12 @@ class ChatPlus(Star):
                 _gww_sender_id_for_convert = str(event.get_sender_id())
                 _converted_count = (
                     self.cache_manager.convert_window_buffered_to_regular(
-                        chat_id, _gww_sender_id_for_convert, token=_gww_window_token
+                        chat_id,
+                        _gww_sender_id_for_convert,
+                        token=_gww_window_token,
+                        merge_group_id=self._get_smart_merge_group_id(
+                            current_message_cache
+                        ),
                     )
                 )
                 if _converted_count > 0:
@@ -10263,6 +10869,12 @@ class ChatPlus(Star):
 
             if self.debug_mode:
                 logger.info("=" * 60)
+            if getattr(event, "is_at_or_wake_command", False):
+                event.call_llm = True
+                if self.debug_mode:
+                    logger.info(
+                        "【步骤7】已设置call_llm标记，防止平台默认LLM兜底处理决策AI不回复消息"
+                    )
             return
 
         # 🔧 processing_id 作为插件内部处理实例ID，与平台重复推送去重ID解耦
@@ -10274,6 +10886,8 @@ class ChatPlus(Star):
         wait_interval = self.concurrent_wait_interval  # 每次循环等待秒数
 
         for loop_count in range(max_wait_loops):
+            if self._retired:
+                return
             if self.concurrent_mode == "smart":
                 consumed = await SmartConcurrentManager.is_consumed(message_id)
                 if consumed:
@@ -10297,6 +10911,7 @@ class ChatPlus(Star):
                             _fallback = dict(_sm)
                             _fallback.pop("window_buffered", None)
                             _fallback.pop("smart_batch_dynamic_hint", None)
+                            _fallback.pop("gww_merge_group_id", None)
                             self.cache_manager.add_to_cache(
                                 chat_id,
                                 _fallback,
@@ -10308,9 +10923,11 @@ class ChatPlus(Star):
                         )
                     # 同时缓存 anchor 自身
                     if cached_message_data:
+                        _absorbed_anchor_cache = dict(cached_message_data)
+                        _absorbed_anchor_cache.pop("gww_merge_group_id", None)
                         self.cache_manager.add_to_cache(
                             chat_id,
-                            dict(cached_message_data),
+                            _absorbed_anchor_cache,
                             source="Smart并发-决策后被吸收-anchor",
                         )
                         logger.info(
@@ -10346,19 +10963,42 @@ class ChatPlus(Star):
                     if cid == chat_id and msg_id != message_id
                 ]
 
-                if not existing_processing:
+                flow_owner = self._chat_flow_owners.get(chat_id)
+                proactive_processing = chat_id in self.proactive_processing_sessions
+                gww_busy = chat_id in self._group_wait_window_chats
+                external_flow_busy = bool(flow_owner) or proactive_processing or gww_busy
+
+                if not existing_processing and not external_flow_busy:
                     # 没有其他消息在处理，立即标记并退出
                     self.processing_sessions[message_id] = chat_id
+                    self._normal_flow_intent_sessions.pop(message_id, None)
                     if self.debug_mode:
                         logger.info(f"  已标记消息 {message_id[:30]}... 为本插件处理中")
                     break
 
+                external_flow_owner_name = ""
+                if external_flow_busy:
+                    if gww_busy:
+                        external_flow_owner_name = "group_wait_window"
+                    else:
+                        external_flow_owner_name = (
+                            flow_owner.get("owner", "proactive")
+                            if isinstance(flow_owner, dict)
+                            else "proactive"
+                        )
+
             # 🔓 释放锁后再进行等待（避免阻塞其他消息）
             if loop_count == 0:
-                logger.warning(
-                    f"⚠️ [并发检测] 会话 {chat_id} 中有 {len(existing_processing)} 条消息正在处理中，"
-                    f"开始等待（最多 {max_wait_loops} 次，每次 {wait_interval} 秒）..."
-                )
+                if external_flow_busy:
+                    logger.warning(
+                        f"⚠️ [并发检测] 会话 {chat_id} 正被 {external_flow_owner_name} 占用，"
+                        f"开始等待（最多 {max_wait_loops} 次，每次 {wait_interval} 秒）..."
+                    )
+                else:
+                    logger.warning(
+                        f"⚠️ [并发检测] 会话 {chat_id} 中有 {len(existing_processing)} 条消息正在处理中，"
+                        f"开始等待（最多 {max_wait_loops} 次，每次 {wait_interval} 秒）..."
+                    )
                 try:
                     setattr(self, f"_concurrent_wait_start_{message_id}", True)
                 except Exception:
@@ -10372,21 +11012,51 @@ class ChatPlus(Star):
                 )
         else:
             # 循环结束仍有消息在处理，强制标记并继续
+            fallback_due_external_flow = False
+            fallback_owner_name = ""
             async with self.concurrent_lock:
                 still_processing = [
                     msg_id
                     for msg_id, cid in self.processing_sessions.items()
                     if cid == chat_id and msg_id != message_id
                 ]
-                if still_processing:
-                    logger.warning(
-                        f"⚠️ [并发警告] 等待 {max_wait_loops * wait_interval:.1f} 秒后仍有 "
-                        f"{len(still_processing)} 条消息在处理，强制继续执行（可能产生竞争）"
-                    )
-                # 即使有竞争也要标记，否则这条消息无法被清理
-                self.processing_sessions[message_id] = chat_id
-                if self.debug_mode:
-                    logger.info(f"  已标记消息 {message_id[:30]}... 为本插件处理中")
+
+                flow_owner = self._chat_flow_owners.get(chat_id)
+                proactive_processing = chat_id in self.proactive_processing_sessions
+                gww_busy_fallback = chat_id in self._group_wait_window_chats
+                if flow_owner or proactive_processing or gww_busy_fallback:
+                    fallback_due_external_flow = True
+                    if gww_busy_fallback:
+                        fallback_owner_name = "group_wait_window"
+                    else:
+                        fallback_owner_name = (
+                            flow_owner.get("owner", "proactive")
+                            if isinstance(flow_owner, dict)
+                            else "proactive"
+                        )
+                elif still_processing:
+                    fallback_due_external_flow = True
+                    fallback_owner_name = "normal"
+                else:
+                    self.processing_sessions[message_id] = chat_id
+                    self._normal_flow_intent_sessions.pop(message_id, None)
+                    if self.debug_mode:
+                        logger.info(f"  已标记消息 {message_id[:30]}... 为本插件处理中")
+
+            if fallback_due_external_flow:
+                logger.warning(
+                    f"⚠️ [并发保护] 会话 {chat_id} 被 {fallback_owner_name} 占用超时，"
+                    "当前普通回复不强行生成，回退为缓存等待后续转正"
+                )
+                self._cache_busy_turn(event, chat_id, message_id, cached_message_data, _gww_window_token)
+                try:
+                    _wait_start_attr = f"_concurrent_wait_start_{message_id}"
+                    if hasattr(self, _wait_start_attr):
+                        delattr(self, _wait_start_attr)
+                except Exception:
+                    pass
+                event.call_llm = True
+                return
 
         # 🆕 v1.2.2-hotfix.1: 并发等待后刷新上下文
         # 在并发等待期间，前一条消息的AI回复可能已经保存到官方对话历史中。
@@ -10409,8 +11079,13 @@ class ChatPlus(Star):
                 if _refreshed_history is not None:
                     history_messages = _refreshed_history
                     _bot_id = event.get_self_id()
-                    _window_buffered_msgs = (
-                        self.cache_manager.get_window_buffered_messages(chat_id)
+                    _window_buffered_msgs = self._get_merged_window_messages(
+                        chat_id,
+                        str(event.get_sender_id()),
+                        _gww_window_token,
+                        merge_group_id=self._get_smart_merge_group_id(
+                            current_message_cache
+                        ),
                     )
                     formatted_context = await ContextManager.format_context_for_ai(
                         history_messages,
@@ -10433,67 +11108,6 @@ class ChatPlus(Star):
                 logger.warning(
                     f"🔄 [并发刷新] 刷新上下文失败，使用原始上下文: {_refresh_err}"
                 )
-
-        # 🆕 在读空气AI判定确认回复后，检查主动对话成功并重置计时器
-        # 关键逻辑：只有AI真正决定回复时，才判定主动对话成功
-        if should_reply and self.proactive_enabled:
-            chat_key = ProbabilityManager.get_chat_key(
-                platform_name, is_private, chat_id
-            )
-
-            # ✅ 在AI决定回复时，检查是否为主动对话成功
-            state = ProactiveChatManager.get_chat_state(chat_key)
-            proactive_active = state.get("proactive_active", False)
-            outcome_recorded = state.get("proactive_outcome_recorded", False)
-            last_proactive_time = state.get("last_proactive_time", 0)
-            current_time = time.time()
-
-            # 检查是否在提升期内
-            boost_duration = self.proactive_temp_boost_duration
-            in_boost_period = (current_time - last_proactive_time) <= boost_duration
-
-            # 只有主动对话活跃、未判定过、且在提升期内，才判定为成功
-            if proactive_active and not outcome_recorded and in_boost_period:
-                # 检测是否快速回复（30秒内）
-                is_quick_reply = (current_time - last_proactive_time) <= 30
-
-                # 检测是否多人回复（基于追踪器）
-                is_multi_user = False
-                if chat_key in self._proactive_reply_users:
-                    tracked_proactive_time = float(
-                        self._proactive_reply_users[chat_key].get("proactive_time", 0)
-                    )
-                    if abs(tracked_proactive_time - float(last_proactive_time)) < 1e-6:
-                        is_multi_user = (
-                            len(self._proactive_reply_users[chat_key]["users"]) >= 2
-                        )
-
-                # 记录成功互动（AI真正决定回复，才算成功）
-                ProactiveChatManager.record_proactive_success(
-                    chat_key, self.config, is_quick_reply, is_multi_user
-                )
-
-                if self.debug_mode:
-                    logger.info(
-                        f"✅ [主动对话成功] 群{chat_key} - "
-                        f"AI决定回复，快速回复={is_quick_reply}, 多人回复={is_multi_user}"
-                    )
-
-            # 取消主动对话的临时概率提升与连续尝试（AI已决定回复）
-            ProactiveChatManager.check_and_handle_reply_after_proactive(
-                chat_key, self.config, force=True
-            )
-            ProactiveChatManager.record_bot_reply(chat_key, is_proactive=False)
-            if self.debug_mode:
-                logger.info("[主动对话] 读空气AI判定确认回复，已重置主动对话计时器")
-
-            # 🆕 v1.2.1: 记录回复到密度管理器（主动对话确认回复）
-            if self.enable_reply_density_limit:
-                try:
-                    await ReplyDensityManager.record_reply(chat_key)
-                except Exception as e:
-                    if self.debug_mode:
-                        logger.warning(f"[回复密度] 记录回复失败: {e}")
 
         # 🆕 冷却解除统一延后到 AI 回复真正成功发送之后处理
         # 🆕 v1.2.0: 对话疲劳重置（在AI决策确认回复后、生成回复前执行）
@@ -10585,8 +11199,13 @@ class ChatPlus(Star):
                     bot_id,
                     include_timestamp=self.include_timestamp,
                     include_sender_info=self.include_sender_info,
-                    window_buffered_messages=self.cache_manager.get_window_buffered_messages(
-                        chat_id
+                    window_buffered_messages=self._get_merged_window_messages(
+                        chat_id,
+                        str(event.get_sender_id()),
+                        _gww_window_token,
+                        merge_group_id=self._get_smart_merge_group_id(
+                            current_message_cache
+                        ),
                     ),
                     poke_notice=poke_notice_text,
                 )
@@ -10618,7 +11237,15 @@ class ChatPlus(Star):
                             event.get_self_id(),
                             include_timestamp=self.include_timestamp,
                             include_sender_info=self.include_sender_info,
-                            window_buffered_messages=smart_batch_messages,
+                            window_buffered_messages=self._get_merged_window_messages(
+                                chat_id,
+                                str(event.get_sender_id()),
+                                _gww_window_token,
+                                base_messages=smart_batch_messages,
+                                merge_group_id=self._get_smart_merge_group_id(
+                                    current_message_cache
+                                ),
+                            ),
                             poke_notice=poke_notice_text,
                         )
                     except Exception as smart_reply_ctx_err:
@@ -10645,6 +11272,8 @@ class ChatPlus(Star):
                         )
                         smart_batch_reply_hint = ""
 
+            if self._retired:
+                return
             async for result in self._generate_and_send_reply(
                 event,
                 formatted_context,
@@ -10680,23 +11309,21 @@ class ChatPlus(Star):
         🆕 v1.2.0: LLM 请求钩子 - 处理插件与平台/其他插件的上下文冲突
 
         优先级设置为 -1（较低），确保在其他插件（如 emotionai，priority=100000）
-        和平台 LTM（priority=0）之后执行
+        和平台 LongTermMemory / GroupChatContext（priority=0）之后执行
 
-        执行顺序：emotionai(100000) -> 平台LTM(0) -> 本插件(-1)
+        执行顺序：emotionai(100000) -> 平台群聊上下文(0) -> 本插件(-1)
 
         当检测到请求来自本插件时（通过 PLUGIN_REQUEST_MARKER 标记）：
-        1. 使用插件自己的上下文替换平台 LTM 注入的上下文
-        2. 保留其他插件（如 emotionai）注入的 system_prompt 内容
+        1. 使用插件自己的上下文替换平台注入的重复群聊历史（旧版 system_prompt/prompt，新版 extra_user_content_parts）
+        2. 保留其他插件（如 emotionai）注入的 system_prompt / contexts / prompt / extra_user_content_parts 等内容
 
-        这样既能让其他插件的钩子生效，又能避免与平台 LTM 的上下文冲突
+        这样既能让其他插件的钩子生效，又能避免与平台群聊上下文重复注入冲突
         """
         from .utils.reply_handler import (
-            PLUGIN_REQUEST_MARKER,
             PLUGIN_CUSTOM_CONTEXTS,
             PLUGIN_CUSTOM_SYSTEM_PROMPT,
             PLUGIN_CUSTOM_PROMPT,
             PLUGIN_IMAGE_URLS,
-            PLUGIN_FUNC_TOOL,
             PLUGIN_CURRENT_MESSAGE,
             PLUGIN_ENABLE_TOOLS_REMINDER,
             PLUGIN_TOOLS_REMINDER_PERSONA_FILTER,
@@ -10709,6 +11336,9 @@ class ChatPlus(Star):
         if not is_plugin_request:
             # 不是本插件的请求，不做任何处理
             return
+
+        # 4.30 已把本轮流式偏好存入 AgentInput，恢复事件原值以免影响后续请求。
+        self._restore_event_streaming(event)
 
         self._check_compliance_status()
 
@@ -10786,23 +11416,29 @@ class ChatPlus(Star):
                         "[逐插件隔离] 已使用逐插件 prompt 隔离，"
                         f"涉及插件: {list(per_plugin_injections.keys())}"
                     )
-            else:
-                # 🔧 回退：使用原有差分逻辑
-                absorbed_prompt_texts = self._extract_third_party_prompt_additions(
-                    req_snapshot.get("prompt", "") or "",
-                    plugin_short_prompt,
+
+            # 残余兜底：即使逐插件追踪存在，也从最终快照再差分一次。
+            # 这能覆盖热加载、加载顺序或包装失败导致未被 tracking 捕获的插件。
+            residual_prompt_texts = self._extract_third_party_prompt_additions(
+                req_snapshot.get("prompt", "") or "",
+                plugin_short_prompt,
+                plugin_prompt,
+            )
+            if residual_prompt_texts:
+                plugin_prompt = self._merge_safe_injected_text_into_prompt(
                     plugin_prompt,
+                    residual_prompt_texts,
                 )
-                if absorbed_prompt_texts:
-                    plugin_prompt = self._merge_safe_injected_text_into_prompt(
-                        plugin_prompt,
-                        absorbed_prompt_texts,
-                    )
-                    self._log_third_party_prompt_absorption(absorbed_prompt_texts)
-                elif self.debug_mode and self._is_meaningful_text(
+                absorbed_prompt_texts.extend(residual_prompt_texts)
+                self._log_third_party_prompt_absorption(residual_prompt_texts)
+            elif (
+                self.debug_mode
+                and not per_plugin_injections
+                and self._is_meaningful_text(
                     req_snapshot.get("prompt", "")
-                ):
-                    logger.info("[兼容增强][详细] 未吸收到安全的第三方prompt补充内容")
+                )
+            ):
+                logger.info("[兼容增强][详细] 未吸收到安全的第三方prompt补充内容")
         except Exception as e:
             # 冗余回退
             logger.error(f"[兼容增强] prompt 隔离失败: {e}", exc_info=True)
@@ -10831,20 +11467,25 @@ class ChatPlus(Star):
                         "[逐插件隔离] 已使用逐插件上下文隔离，"
                         f"涉及插件: {list(per_plugin_injections.keys())}"
                     )
-            else:
-                # 🔧 回退：使用原有差分逻辑（兼容补丁未安装或失败的场景）
-                absorbed_contexts = self._extract_third_party_context_additions(
-                    req_snapshot.get("contexts", []),
+
+            # 残余兜底：逐插件结果之外，再保留快照中仍未合并的 contexts。
+            residual_contexts = self._extract_third_party_context_additions(
+                req_snapshot.get("contexts", []),
+                plugin_contexts,
+            )
+            if residual_contexts:
+                plugin_contexts = self._merge_safe_injected_contexts(
                     plugin_contexts,
+                    residual_contexts,
                 )
-                if absorbed_contexts:
-                    plugin_contexts = self._merge_safe_injected_contexts(
-                        plugin_contexts,
-                        absorbed_contexts,
-                    )
-                    self._log_third_party_context_absorption(absorbed_contexts)
-                elif self.debug_mode and req_snapshot.get("contexts"):
-                    logger.info("[兼容增强][详细] 未保留额外的第三方上下文注入")
+                absorbed_contexts.extend(residual_contexts)
+                self._log_third_party_context_absorption(residual_contexts)
+            elif (
+                self.debug_mode
+                and not per_plugin_injections
+                and req_snapshot.get("contexts")
+            ):
+                logger.info("[兼容增强][详细] 未保留额外的第三方上下文注入")
         except Exception as e:
             # 冗余回退：逐插件路径异常时，尝试原有差分逻辑
             logger.error(f"[兼容增强] 上下文隔离失败: {e}", exc_info=True)
@@ -10876,6 +11517,10 @@ class ChatPlus(Star):
                     injected.append(f"图片({len(pinj['image_urls_added'])}个)")
                 if pinj.get("audio_urls_added"):
                     injected.append(f"音频({len(pinj['audio_urls_added'])}个)")
+                # extra_parts_added 仅记录到日志，不在此处合并到 prompt/contexts：
+                # 这些 TextPart 保留在 req.extra_user_content_parts 中，
+                # 由框架自动拼接到用户消息末尾，并在 on_llm_request 末尾
+                # 的 GCC 过滤阶段随 snapshot_extra 一起保留。
                 if pinj.get("extra_parts_added"):
                     injected.append("extra_content_parts")
                 if injected:
@@ -10907,23 +11552,54 @@ class ChatPlus(Star):
                     if _u not in _aud_seen:
                         _aud_seen.add(_u)
                         _merged_audio_urls.append(_u)
-        else:
-            # 回退：从快照提取第三方追加的 URL
-            for _u in req_snapshot.get("image_urls", []):
-                if _u not in _img_seen:
-                    _img_seen.add(_u)
-                    _merged_image_urls.append(_u)
-            for _u in req_snapshot.get("audio_urls", []):
-                if _u not in _aud_seen:
-                    _aud_seen.add(_u)
-                    _merged_audio_urls.append(_u)
+
+        # 快照残余兜底：覆盖未包装插件追加的图片/音频，同时用 seen 去重。
+        for _u in req_snapshot.get("image_urls", []):
+            if _u not in _img_seen:
+                _img_seen.add(_u)
+                _merged_image_urls.append(_u)
+        for _u in req_snapshot.get("audio_urls", []):
+            if _u not in _aud_seen:
+                _aud_seen.add(_u)
+                _merged_audio_urls.append(_u)
 
         req.image_urls = _merged_image_urls
         if _merged_audio_urls:
             req.audio_urls = _merged_audio_urls
 
-        # 🔧 使用插件自己的上下文替换平台 LTM 注入的上下文
-        # 平台 LTM 的 on_req_llm 方法会修改 req.contexts 和 req.system_prompt
+        # 🆕 视频/文件路径合并：读取插件存储的原始数据 + 第三方插件注入
+        _plugin_video_paths = event.get_extra("_plugin_media_video_paths", []) or []
+        _merged_video_paths = list(_plugin_video_paths) if _plugin_video_paths else []
+        _plugin_file_infos = event.get_extra("_plugin_media_file_infos", []) or []
+        _merged_file_infos = list(_plugin_file_infos) if _plugin_file_infos else []
+        _vid_seen = set(_merged_video_paths)
+        _fil_seen = set(
+            json.dumps(fi, ensure_ascii=False, sort_keys=True)
+            for fi in _merged_file_infos
+            if isinstance(fi, dict)
+        )
+
+        if per_plugin_injections:
+            for _pdata in per_plugin_injections.values():
+                for _v in _pdata.get("video_paths_added", []):
+                    if _v not in _vid_seen:
+                        _vid_seen.add(_v)
+                        _merged_video_paths.append(_v)
+                for _fi in _pdata.get("file_infos_added", []):
+                    if isinstance(_fi, dict):
+                        _fi_key = json.dumps(_fi, ensure_ascii=False, sort_keys=True)
+                        if _fi_key not in _fil_seen:
+                            _fil_seen.add(_fi_key)
+                            _merged_file_infos.append(_fi)
+
+        # 写回合并后的数据到 event extras（供后续钩子和第三方插件读取）
+        if _merged_video_paths:
+            event.set_extra("_plugin_media_video_paths", _merged_video_paths)
+        if _merged_file_infos:
+            event.set_extra("_plugin_media_file_infos", _merged_file_infos)
+
+        # 🔧 使用插件自己的上下文替换平台重复群聊历史
+        # 旧版 LTM 可能修改 req.contexts / req.system_prompt，新版 GCC 可能追加 extra_user_content_parts
         # 我们需要恢复插件自己的设置
         req.contexts = plugin_contexts
         # 🔧 把 req.prompt 从短消息（当前用户消息原文，用于向量检索类插件的召回）
@@ -10932,52 +11608,45 @@ class ChatPlus(Star):
         #    向量检索正常工作，不会触发 token 超限截断警告。
         req.prompt = plugin_prompt
 
-        # 🔧 保护 extra_user_content_parts：快照中有但属性不存在时恢复快照值
-        # 其他插件（如 livingmemory）可能读取此字段获取图片描述等数据
-        # 使用 hasattr 而非 getattr 检查，避免属性存在但为空列表时错误覆盖
+        # 🔧 过滤 extra_user_content_parts：仅移除平台 GroupChatContext 注入的
+        # 重复群聊历史。第三方插件通过 extra_user_content_parts 注入的内容
+        # 保持原样进入 ProviderRequest，由框架拼到用户消息末尾。
         snapshot_extra = req_snapshot.get("extra_user_content_parts", [])
-        if snapshot_extra and not hasattr(req, "extra_user_content_parts"):
+        current_extra = getattr(req, "extra_user_content_parts", None)
+        if isinstance(current_extra, list):
+            source_extra = current_extra
+            # 理论上当前列表就是快照列表；若中途被异常清空，用快照兜底保留。
+            if not source_extra and snapshot_extra:
+                source_extra = list(snapshot_extra)
+        else:
+            source_extra = list(snapshot_extra) if isinstance(snapshot_extra, list) else []
+
+        if source_extra:
+            _filtered = []
+            _removed_gcc_extra_count = 0
+            for part in source_extra:
+                if self._is_platform_group_context_extra_part(part):
+                    _removed_gcc_extra_count += 1
+                    continue
+                _filtered.append(part)
+            req.extra_user_content_parts = _filtered
+            if _removed_gcc_extra_count and self.debug_mode:
+                logger.info(
+                    f"[兼容增强] 已移除平台 GroupChatContext extra 块 {_removed_gcc_extra_count} 个，"
+                    f"保留第三方 extra 块 {len(_filtered)} 个"
+                )
+        elif not hasattr(req, "extra_user_content_parts"):
             req.extra_user_content_parts = list(snapshot_extra)
 
         # 🔧 工具集兼容辅助：同时兼容 ToolSet(.tools) 与 FunctionToolManager(.func_list)
         def _get_compatible_tools(tool_container):
             return ToolsReminder._extract_tools_from_container(tool_container)
 
-        # 🔧 合并插件工具集与框架内置工具，而非直接替换
-        # 旧逻辑直接用 plugin_tool_set 替换 req.func_tool，会丢失框架内置工具
-        # （如 sandbox/shell/python/cron/send_message 等由 build_main_agent 注入的工具），
-        # 导致 AI 无法调用 AstrBot 内部工具。
-        # 新逻辑：以 req.func_tool（已含框架内置工具）为基础，合并插件注册的工具（@llm_tool）。
-        # 兼容性：同时支持 ToolSet(.tools) 与 FunctionToolManager(.func_list)，适配新旧版本 AstrBot。
-        plugin_tool_set = event.get_extra(PLUGIN_FUNC_TOOL)
-        if plugin_tool_set is not None:
-            plugin_tools = _get_compatible_tools(plugin_tool_set)
-            if req.func_tool is None:
-                req.func_tool = plugin_tool_set
-            elif hasattr(req.func_tool, "merge") and hasattr(plugin_tool_set, "tools"):
-                # 优先使用 ToolSet.merge()，仅在双方都是 ToolSet 风格对象时使用
-                req.func_tool.merge(plugin_tool_set)
-            elif hasattr(req.func_tool, "add_tool"):
-                # ToolSet 风格对象：逐个 add_tool 手动合并
-                for tool in plugin_tools:
-                    req.func_tool.add_tool(tool)
-            elif hasattr(req.func_tool, "remove_func") and hasattr(
-                req.func_tool, "func_list"
-            ):
-                # FunctionToolManager 风格对象：逐个替换同名工具后追加
-                for tool in plugin_tools:
-                    req.func_tool.remove_func(tool.name)
-                    req.func_tool.func_list.append(tool)
-            else:
-                # 最终回退：类型不兼容时直接替换
-                req.func_tool = plugin_tool_set
-        # 如果 plugin_tool_set 为 None（获取失败），保留 req.func_tool 原样（框架工具仍可用）
-
         # 🔧 合并 system_prompt：优先使用重写结果，失败时 helper 内部已做保守回退
         req.system_prompt = rewrite_result.merged_system_prompt
 
         # 🆕 v1.2.2-hotfix.1: 追加插件静态指令到 system_prompt（提高整块缓存命中率）
-        # 注意: prompt 中仍保留静态前缀作为安全网，此处追加不替代
+        # 自定义及默认指令均只追加到系统提示，不在用户消息内重复。
         plugin_static_instructions = event.get_extra(
             PLUGIN_CUSTOM_STATIC_INSTRUCTIONS, ""
         )
@@ -10988,38 +11657,15 @@ class ChatPlus(Star):
                     f"  ✅ 已追加插件静态指令到 system_prompt，长度: {len(plugin_static_instructions)} 字符"
                 )
 
-        # 🔧 修复：注入 Skills 提示词，避免插件接管 LLM 请求后丢失技能识别
-        # 原因：插件通过 event.request_llm() 创建的 ProviderRequest 没有 conversation 对象，
-        # 导致框架的 _ensure_persona_and_skills() 跳过执行，Skills 提示词不会被注入。
-        # 这里手动加载活跃的 Skills 并追加到 system_prompt 中。
+        # 4.30 的构建器按工具模式生成调用指引，不能重复追加或重建被禁用的工具。
+        from .utils.agent_integration import apply_request_capabilities
+
+        tool_schema_mode = "full"
         try:
-            from astrbot.core.skills.skill_manager import (
-                SkillManager,
-                build_skills_prompt,
-            )
-
-            skill_manager = SkillManager()
-            skills = skill_manager.list_skills(active_only=True)
-            if skills:
-                skills_prompt = build_skills_prompt(skills)
-                req.system_prompt += f"\n{skills_prompt}\n"
-                if self.debug_mode:
-                    logger.info(f"  ✅ 已注入 Skills 提示词，技能数量: {len(skills)}")
-        except Exception as e:
-            logger.warning(f"⚠️ 注入 Skills 提示词时出错（不影响主流程）: {e}")
-
-        # 🔧 确保有工具时 system_prompt 包含工具调用指引
-        # 框架的 build_main_agent 在 on_llm_request 钩子之前已添加 TOOL_CALL_PROMPT，
-        # 但如果框架当时没有工具（全部由本钩子合并进来），则该提示词缺失，需要补充。
+            tool_schema_mode = await apply_request_capabilities(self.context, event, req)
+        except Exception as exc:
+            logger.warning(f"会话能力解析失败，保留平台原有设置: {exc}")
         current_tools = _get_compatible_tools(req.func_tool)
-        if current_tools:
-            try:
-                from astrbot.core.astr_main_agent_resources import TOOL_CALL_PROMPT
-
-                if TOOL_CALL_PROMPT not in req.system_prompt:
-                    req.system_prompt += f"\n{TOOL_CALL_PROMPT}\n"
-            except ImportError:
-                pass
 
         # P1: 工具提醒追加到 system_prompt 末尾（工具列表是系统级指令，放在 system 参数中
         # AI 会以更高权重遵守。提示词格式与原 user prompt 版本完全一致。）
@@ -11044,11 +11690,6 @@ class ChatPlus(Star):
                         )
                     )
 
-                current_conf = (
-                    self.context.get_config(umo=event.unified_msg_origin) or {}
-                )
-                provider_settings = current_conf.get("provider_settings", {})
-                tool_schema_mode = provider_settings.get("tool_schema_mode", "full")
                 include_tool_parameters = tool_schema_mode != "skills_like"
 
                 tools = ToolsReminder.tools_to_info(
@@ -11074,7 +11715,11 @@ class ChatPlus(Star):
         # proactive_chat_manager 预先存入 event extra，此处统一处理）。
         mood_hint = event.get_extra("_group_chat_plus_mood_hint", None)
         if mood_hint:
-            req.system_prompt += f"\n\n{mood_hint}"
+            req.system_prompt += (
+                "\n\n[系统-情绪提示开始]\n"
+                + mood_hint
+                + "\n[系统-情绪提示结束]"
+            )
             if self.debug_mode:
                 logger.info(f"  ✅ 已追加情绪提示到 system_prompt")
 
@@ -11112,7 +11757,8 @@ class ChatPlus(Star):
             event.set_extra(PLUGIN_IMAGE_URLS, None)
             event.set_extra("_plugin_audio_urls", None)
             event.set_extra("_plugin_media_audio_urls", None)
-            event.set_extra(PLUGIN_FUNC_TOOL, None)
+            event.set_extra("_plugin_media_video_paths", None)
+            event.set_extra("_plugin_media_file_infos", None)
             event.set_extra(PLUGIN_CURRENT_MESSAGE, None)
             event.set_extra(PLUGIN_ENABLE_TOOLS_REMINDER, None)
             event.set_extra(PLUGIN_TOOLS_REMINDER_PERSONA_FILTER, None)
@@ -11125,60 +11771,60 @@ class ChatPlus(Star):
             # 清理失败不影响主流程，仅记录警告
             logger.warning(f"⚠️ 清理event.extra字段时发生错误: {e}")
 
+    if hasattr(filter, "on_agent_begin"):
+        @filter.on_agent_begin(priority=-1)
+        async def on_agent_begin(self, event: AstrMessageEvent, run_context):
+            """仅在平台授权本轮主会话后补齐已启用的子代理能力。"""
+            if not event.get_extra("_gcp_native_session"):
+                return
+            from .utils.agent_integration import bind_delegation
+
+            try:
+                await bind_delegation(self.context, event, run_context)
+            except Exception as exc:
+                logger.warning(f"本轮不启用子代理，主会话保持原有工具: {exc}")
+
     @filter.on_llm_response(priority=-1)
     async def on_llm_response(self, event: AstrMessageEvent, response):
-        """
-        🔧 多轮工具调用修复：agent完成信号
+        """在平台组装最终文本之前清理模型误输出的标记，不改工具调用或其他插件。"""
+        message_id = self._get_processing_id(event)
+        async with self.concurrent_lock:
+            if message_id not in self.processing_sessions:
+                return
+        if response and getattr(response, "tools_call_name", None):
+            return
 
-        当agent真正完成时（所有工具调用结束，不再有后续LLM调用），
-        AstrBot框架触发此钩子（在on_agent_done中调用）。
+        from .utils.reply_output import clean_chain, clean_text
 
-        此钩子在最后一次 after_message_sent 之前触发，
-        用于设置标志，告知 after_message_sent 可以最终保存所有累积的回复。
+        if response:
+            chain = getattr(response, "result_chain", None)
+            if chain and getattr(chain, "chain", None):
+                clean_chain(chain.chain)
+            elif getattr(response, "completion_text", None):
+                response.completion_text = clean_text(response.completion_text)
+        if not hasattr(filter, "on_agent_done"):
+            await self._mark_agent_finished(event, response)
 
-        对于agent最终没有文本输出的情况（如工具直接返回结果），
-        此处还负责将之前累积的中间文本保存到历史。
-        """
-        try:
-            message_id = self._get_processing_id(event)
+    if hasattr(filter, "on_agent_done"):
+        @filter.on_agent_done(priority=-1)
+        async def on_agent_done(self, event: AstrMessageEvent, run_context, response):
+            """4.30 以 Agent 退出作为终态。待处理的追加输入可能让普通响应继续运行。"""
+            if getattr(run_context.context, "is_subagent", False):
+                return
+            await self._mark_agent_finished(event, response, run_context.run_end_reason)
 
-            # 仅处理由本插件触发的消息
-            async with self.concurrent_lock:
-                if message_id not in self.processing_sessions:
-                    return
-
-            # 设置agent完成标志
+    async def _mark_agent_finished(self, event, response, reason="completed"):
+        message_id = self._get_processing_id(event)
+        async with self.concurrent_lock:
+            if message_id not in self.processing_sessions:
+                return
+            event.set_extra("_gcp_agent_end_reason", reason)
             self._agent_done_flags.add(message_id)
 
-            if self.debug_mode:
-                pending_count = len(self._pending_bot_replies.get(message_id, []))
-                logger.info(
-                    f"[on_llm_response] agent已完成，message_id={message_id[:30]}...，"
-                    f"已累积 {pending_count} 段回复文本"
-                )
-
-            # 🔧 边界情况处理：如果agent完成但最终response没有文本
-            # （例如工具直接发送结果），而之前有累积的中间文本，
-            # 需要在此处触发保存，因为不会再有 after_message_sent 调用
-            has_final_text = bool(
-                response
-                and (
-                    getattr(response, "completion_text", None)
-                    or getattr(response, "result_chain", None)
-                )
-            )
-            pending_texts = self._pending_bot_replies.get(message_id, [])
-
-            if not has_final_text and pending_texts:
-                # agent完成，但没有最终文本输出，且有之前累积的中间文本
-                # 需要在此保存，因为不会再有 after_message_sent
-                logger.info(
-                    f"[on_llm_response] agent完成但无最终文本，保存 {len(pending_texts)} 段累积文本"
-                )
-                await self._finalize_bot_reply_save(event, message_id)
-
-        except Exception as e:
-            logger.error(f"[on_llm_response] 处理失败: {e}", exc_info=True)
+        # 无最终文本（例如仅调用工具）时，后续未必再触发 after_message_sent。
+        has_final_text = response and getattr(response, "completion_text", None)
+        if (not has_final_text or reason != "completed") and self._pending_bot_replies.get(message_id):
+            await self._finalize_bot_reply_save(event, message_id)
 
     @filter.on_decorating_result()
     async def on_decorating_result(self, event: AstrMessageEvent):
@@ -11192,8 +11838,13 @@ class ChatPlus(Star):
         - 检查重复消息（若与最近回复重复，清空结果以跳过发送）
         """
         try:
-            is_private = event.is_private_chat()
-            chat_id = event.get_group_id() if not is_private else event.get_sender_id()
+            # 新实例可能收到旧轮次的模型结果。仅处理本插件提交、尚未交付的回复。
+            if event.get_extra("_gcp_active_reply", False) and not self._is_enabled(event):
+                result = event.get_result()
+                if result and result.is_llm_result():
+                    event.clear_result()
+                return
+            chat_id = state_id(event)
 
             # 🔧 修复：使用processing_id作为键进行检查
             message_id = self._get_processing_id(event)
@@ -11211,6 +11862,13 @@ class ChatPlus(Star):
             if not result.is_llm_result():
                 return
 
+            from .utils.reply_output import clean_chain
+
+            clean_chain(result.chain)
+            if not result.chain:
+                event.clear_result()
+                return
+
             # 提取纯文本
             reply_text = "".join(
                 self._coerce_component_text(getattr(comp, "text", None))
@@ -11219,14 +11877,7 @@ class ChatPlus(Star):
             if not reply_text:
                 return
 
-            self.raw_reply_cache[message_id] = reply_text
-
-            # 🔧 多轮工具调用支持：累积原始回复文本
-            if message_id not in self._pending_bot_replies:
-                self._pending_bot_replies[message_id] = []
-            self._pending_bot_replies[message_id].append(reply_text)
-
-            # 🆕 v1.2.0: 应用输出内容过滤（独立于保存过滤）
+            original_text = reply_text
             filtered_reply_text = reply_text
             try:
                 filtered_reply_text = self.content_filter.process_for_output(reply_text)
@@ -11255,8 +11906,6 @@ class ChatPlus(Star):
                 if self.debug_mode:
                     logger.info("[输出过滤] 过滤后内容为空，跳过发送")
                 event.clear_result()
-                if message_id in self.raw_reply_cache:
-                    del self.raw_reply_cache[message_id]
                 return
 
             # 🔧 重要：重复检测必须在错字模拟之前执行，基于原始内容检测
@@ -11300,8 +11949,6 @@ class ChatPlus(Star):
                         event.clear_result()
                         # 🔧 标记为重复拦截（由 on_group_message 的 finally 块统一清理）
                         self._duplicate_blocked_messages[message_id] = True
-                        if message_id in self.raw_reply_cache:
-                            del self.raw_reply_cache[message_id]
                         if self.debug_mode:
                             logger.info(
                                 f"[装饰阶段] 已标记消息为重复拦截: {message_id[:30]}...（将跳过AI消息保存，但保存用户消息）"
@@ -11321,34 +11968,11 @@ class ChatPlus(Star):
 
                         return
 
-            # 🔧 修复竞态条件：通过重复检测后，立即写入 recent_replies_cache
-            # 原来的逻辑是在 after_message_sent 中才写入，但此时消息已经发送
-            # 如果两条消息并发处理，都在 after_message_sent 之前到达此处，
-            # 两条都会通过重复检测，导致重复发送
-            # 现在在检测通过后立即写入，防止并发消息通过相同检测
-            if self.enable_duplicate_filter and reply_text:
-                try:
-                    if chat_id not in self.recent_replies_cache:
-                        self.recent_replies_cache[chat_id] = []
-                    self.recent_replies_cache[chat_id].append(
-                        {
-                            "content": reply_text,  # 使用原始内容（未添加错字）
-                            "timestamp": time.time(),
-                        }
-                    )
-                    # 🔒 限制缓存大小
-                    max_cache_size = min(
-                        max(10, self.duplicate_filter_check_count * 2),
-                        self._DUPLICATE_CACHE_SIZE_LIMIT,
-                    )
-                    if len(self.recent_replies_cache[chat_id]) > max_cache_size:
-                        self.recent_replies_cache[chat_id] = self.recent_replies_cache[
-                            chat_id
-                        ][-max_cache_size:]
-                except Exception:
-                    pass  # 缓存写入失败不影响主流程
+            previous = self._deliveries.pop(message_id, None)
+            if previous:
+                previous.close(event)
+            self._deliveries[message_id] = ReplyDelivery(event, result, original_text, reply_text)
 
-            # 🆕 v1.0.2: 应用错字模拟（在重复检测之后，对原始内容进行装饰性修改）
             if self.typo_enabled and self.typo_generator:
                 if self.debug_mode:
                     logger.info("[装饰阶段] 应用错字模拟")
@@ -11363,6 +11987,7 @@ class ChatPlus(Star):
                             )
 
                         # 更新 result 中的文本内容
+                        self._deliveries[message_id].rendered = processed_reply_text
                         first_text_comp = True
                         for comp in result.chain:
                             if hasattr(comp, "text"):
@@ -11373,7 +11998,7 @@ class ChatPlus(Star):
                                     comp.text = ""
 
                         # 注意：reply_text不更新，保持原始内容用于后续可能的用途
-                        # raw_reply_cache中保存原始内容（未添加错字），用于重复检测缓存
+                        # 重复检测使用本轮投递前保存的无错字文本。
                 except Exception as e:
                     logger.error(f"[错字模拟] 处理时发生异常: {e}", exc_info=True)
 
@@ -11400,6 +12025,8 @@ class ChatPlus(Star):
                 except Exception as e:
                     logger.error(f"[延迟模拟] 处理时发生异常: {e}", exc_info=True)
 
+            if self._retired and event.get_result() is result:
+                event.clear_result()
             # 非重复，不在此处更新缓存（在 after_message_sent 中记录）
         except Exception as e:
             logger.error(f"[装饰阶段] 去重处理失败: {e}", exc_info=True)
@@ -11413,11 +12040,14 @@ class ChatPlus(Star):
 
         注意：所有消息发送都会触发，需要检查是否本插件的回复
         """
+        _normal_owner_chat_id = None
+        _normal_owner_message_id = None
+        _normal_owner_registered = False
         try:
             # 获取会话信息（用于检查标记）
             platform_name = event.get_platform_name()
             is_private = event.is_private_chat()
-            chat_id = event.get_group_id() if not is_private else event.get_sender_id()
+            chat_id = state_id(event)
 
             self._compute_session_integrity(str(chat_id))
 
@@ -11436,94 +12066,35 @@ class ChatPlus(Star):
                     "processing_id": message_id,
                     "started_at": time.time(),
                 }
+                _normal_owner_chat_id = chat_id
+                _normal_owner_message_id = message_id
+                _normal_owner_registered = True
 
                 # 🔧 双重防护：检查此消息是否已经保存过
                 # 当分段插件启用时，同一消息会触发多次 after_message_sent
                 # processing_sessions 是第一道防线（通常已足够）
                 # _saved_messages 是第二道防线（防御异常情况如标记被意外清空）
                 if message_id in self._saved_messages:
-                    if self.debug_mode:
-                        logger.info(
-                            f"[消息发送后] 消息 {message_id[:30]}... 已保存过，跳过"
-                            f"（可能是分段插件的后续段落触发）"
-                        )
-                    else:
-                        logger.info(
-                            "[消息发送后] 检测到重复保存请求（分段消息后续段落），已跳过"
-                        )
                     return
+                delivery = self._deliveries.pop(message_id, None)
+                if delivery:
+                    delivery.close(event)
+                    received, displayed = delivery.confirmed(event)
+                    if received:
+                        self._pending_bot_replies.setdefault(message_id, []).append(received)
+                        event.set_extra("_gcp_reply_sent", True)
+                        recent = self.recent_replies_cache.setdefault(chat_id, [])
+                        recent.append({"content": displayed, "timestamp": time.time()})
+                        limit = min(max(10, self.duplicate_filter_check_count * 2), self._DUPLICATE_CACHE_SIZE_LIMIT)
+                        del recent[:-limit]
 
-                # 🔧 多轮工具调用支持：检查agent是否已完成
-                # on_llm_response 在 agent 真正完成时设置此标志
-                # 如果agent还未完成（工具调用中），回复文本已在 on_decorating_result 中累积，
-                # 此处暂不保存，等待后续的最终调用
-                is_agent_done = message_id in self._agent_done_flags
-
-                # 🆕 提前检查 AI 错误标记（原在下方，需提前用于异常终止检测）
-                ai_error_flag_early = (
-                    hasattr(self, "_ai_error_message_ids")
-                    and message_id in self._ai_error_message_ids
-                )
-
-                if not is_agent_done:
-                    pending_count = len(self._pending_bot_replies.get(message_id, []))
-
-                    # 🆕 修复：当工具调用或 LLM 出错导致 on_agent_done 未被调用时，
-                    # _agent_done_flags 永远不会被设置，导致累积的回复文本丢失。
-                    # 检测以下异常终止信号并强制完成：
-                    # 1. AI 错误标记（_ai_error_message_ids）
-                    # 2. 非 LLM_RESULT 但有文本内容（如 err/aborted 响应）
-                    # 注意：LLM_RESULT 不在此处强制完成——多轮工具调用中 AI 先
-                    # 说话再调工具时中间文本也是 LLM_RESULT，正常完成由
-                    # on_llm_response → _agent_done_flags → after_message_sent 处理。
-                    force_done = False
-                    if ai_error_flag_early and pending_count > 0:
-                        force_done = True
-                        logger.warning(
-                            f"[消息发送后] 检测到 AI 调用错误标记，强制完成 agent "
-                            f"以保存 {pending_count} 段累积回复"
-                        )
-                    elif pending_count > 0:
-                        # 检查当前消息是否已是异常/错误终端响应
-                        # 注意：LLM_RESULT 在此处不强制完成！多轮工具调用中
-                        # AI 先说话再调工具时，中间文本也是 LLM_RESULT 类型。
-                        # 正常完成由 on_llm_response 设置 _agent_done_flags 处理。
-                        # 这里只处理异常终止信号（GENERAL_RESULT + 有文本），
-                        # 此时 on_agent_done 不会被调用，需要强制保存。
-                        _result_obj = event._result if event._result else None
-                        if _result_obj:
-                            try:
-                                _is_llm = _result_obj.is_llm_result()
-                            except Exception:
-                                _is_llm = False
-                            if not _is_llm and _result_obj.chain:
-                                # GENERAL_RESULT 但有文本内容（如 err/aborted 响应），
-                                # 且 on_agent_done 未被调用 → 异常终止，强制保存
-                                _text = "".join(
-                                    self._coerce_component_text(
-                                        getattr(c, "text", None)
-                                    )
-                                    for c in _result_obj.chain
-                                ).strip()
-                                if _text:
-                                    force_done = True
-                                    logger.warning(
-                                        f"[消息发送后] agent_done 标志未设置但收到非 LLM 终端响应"
-                                        f"（长度 {len(_text)} 字符），"
-                                        f"强制保存 {pending_count} 段累积回复"
-                                    )
-
-                    if force_done:
-                        self._agent_done_flags.add(message_id)
-                        is_agent_done = True
-                    else:
-                        logger.info(
-                            f"[消息发送后] agent尚未完成（多轮工具调用中），"
-                            f"已累积 {pending_count} 段回复，等待agent完成后统一保存"
-                        )
-                        return
-
-                # agent已完成，清除标记并进行最终保存
+                # 工具与分段可能先产生发送回调。只有 Agent 结束才能结算整轮。
+                is_error = message_id in getattr(self, "_ai_error_message_ids", set())
+                if message_id not in self._agent_done_flags and not is_error:
+                    return
+                result = event.get_result()
+                if not is_error and not (result and result.is_llm_result()):
+                    return
                 del self.processing_sessions[message_id]
                 self._agent_done_flags.discard(message_id)
 
@@ -11562,10 +12133,31 @@ class ChatPlus(Star):
                 logger.info(f"[消息发送后] 会话 {chat_id} 不是LLM结果，跳过")
                 return
 
+            # 🔧 修复：提前获取 last_cached，避免后续"窗口追加标记"块引用时尚未赋值（UnboundLocalError）
+            # 原来在"保存用户消息"区域才获取，但"窗口追加标记"在保存AI消息阶段就已经引用
+            last_cached = self._message_cache_snapshots.pop(message_id, None)
+            if not last_cached:
+                # 🔧 修复：按 message_id 精确匹配查找，避免消息追踪错误
+                if chat_id in self.pending_messages_cache:
+                    for cached_msg in reversed(self.pending_messages_cache[chat_id]):
+                        if (
+                            isinstance(cached_msg, dict)
+                            and cached_msg.get("message_id") == message_id
+                        ):
+                            last_cached = cached_msg
+                            logger.warning(
+                                "[消息发送后] ⚠️ 从共享缓存按message_id精确匹配获取消息"
+                            )
+                            break
+                if not last_cached:
+                    # 最终回退：从event提取（下方的 if not message_to_save 分支会处理）
+                    logger.warning(
+                        "[消息发送后] ⚠️ 缓存快照和共享缓存均未找到匹配消息，将从event提取"
+                    )
+
             # 提取回复文本
             # 🆕 修复：不仅限于 is_llm_result，当 AI 错误或 on_agent_done 未正常触发时，
             # 也需要弹出 _pending_bot_replies 中累积的中间文本，防止工具调用记录丢失。
-            displayed_bot_reply_text = ""
             original_bot_reply_text = ""
             bot_reply_to_save = None  # 🔧 初始化为None，重复拦截时不保存AI消息
             is_empty_reply = False
@@ -11577,14 +12169,9 @@ class ChatPlus(Star):
             if _should_pop_pending and not is_duplicate_blocked:
                 # 🔧 多轮工具调用支持：使用累积的所有回复文本，而不是仅当前一段
                 accumulated_texts = self._pending_bot_replies.pop(message_id, [])
-                # 清理 raw_reply_cache（不再需要）
-                if hasattr(self, "raw_reply_cache"):
-                    self.raw_reply_cache.pop(message_id, "")
-
                 if accumulated_texts:
                     # 合并所有累积的原始文本
                     original_bot_reply_text = "\n".join(accumulated_texts)
-                    displayed_bot_reply_text = original_bot_reply_text
                     if len(accumulated_texts) > 1:
                         logger.info(
                             f"[消息发送后] 🔧 多轮工具调用：合并了 {len(accumulated_texts)} 段AI回复，"
@@ -11596,13 +12183,8 @@ class ChatPlus(Star):
                             f"已强制弹出并准备保存（ai_error_flag={ai_error_flag}）"
                         )
                 else:
-                    # 回退：从当前 event result 提取（兼容无累积的情况）
-                    displayed_bot_reply_text = "".join(
-                        self._coerce_component_text(getattr(comp, "text", None))
-                        for comp in result_obj.chain
-                    )
-                    original_bot_reply_text = displayed_bot_reply_text
-
+                    # 没有已确认的正文时，不把错误提示、被拦截内容或未发出的分段记为 AI 回复。
+                    original_bot_reply_text = ""
                 if not original_bot_reply_text:
                     is_empty_reply = True
                     logger.warning(
@@ -11655,8 +12237,25 @@ class ChatPlus(Star):
                 # 因为 Phase-2 保存窗口缓冲消息排在AI回复之后，但AI回复时已参考了这些消息
                 # 此标记帮助后续AI理解历史记录中的时序关系
                 try:
+                    _wb_marker_sender_id = str(event.get_sender_id())
+                    _wb_marker_token = 0
+                    if last_cached and isinstance(last_cached, dict):
+                        _wb_marker_sender_id = str(
+                            last_cached.get("gww_reply_sender_id")
+                            or last_cached.get("sender_id")
+                            or event.get_sender_id()
+                        )
+                        _wb_marker_token = int(last_cached.get("gww_reply_token") or 0)
+                    _wb_marker_merge_group_id = self._get_smart_merge_group_id(
+                        last_cached
+                    )
                     _wb_msgs_for_marker = (
-                        self.cache_manager.get_window_buffered_messages(chat_id)
+                        self.cache_manager.get_window_buffered_messages(
+                            chat_id,
+                            sender_id=_wb_marker_sender_id,
+                            token=_wb_marker_token,
+                            merge_group_id=_wb_marker_merge_group_id,
+                        )
                     )
                     if _wb_msgs_for_marker and bot_reply_to_save:
                         _wb_count = len(_wb_msgs_for_marker)
@@ -11672,46 +12271,17 @@ class ChatPlus(Star):
                         f"[窗口追加标记] 添加标记时异常（降级忽略）: {_wb_marker_err}"
                     )
 
+                # 身份提示：附加保存前缀
+                _id_save_prefix = await self._build_identity_save_prefix(event, str(event.get_group_id() or ""))
+                if _id_save_prefix and bot_reply_to_save:
+                    bot_reply_to_save = _id_save_prefix + bot_reply_to_save
+
                 # 保存AI回复到官方存储（使用过滤后的内容）
                 await ContextManager.save_bot_message(
                     event, bot_reply_to_save, self.context, skip_custom_storage=True
                 )
 
                 # 记录到最近回复缓存（用于后续去重，使用原始内容，不含错字）
-                # 🔧 注意：on_decorating_result 中已经提前写入了缓存（修复竞态条件）
-                # 此处仅作为保险：如果 on_decorating_result 未写入（异常路径），这里补写
-                try:
-                    # 检查是否已经在 on_decorating_result 中写入过（避免重复写入）
-                    already_cached = False
-                    if chat_id in self.recent_replies_cache:
-                        for recent in self.recent_replies_cache[chat_id][-3:]:
-                            if (
-                                recent.get("content", "")
-                                == original_bot_reply_text.strip()
-                            ):
-                                already_cached = True
-                                break
-                    if not already_cached:
-                        if chat_id not in self.recent_replies_cache:
-                            self.recent_replies_cache[chat_id] = []
-                        self.recent_replies_cache[chat_id].append(
-                            {
-                                "content": original_bot_reply_text,
-                                "timestamp": time.time(),
-                            }  # ← 使用原始内容
-                        )
-                        # 🔒 限制缓存大小（保留配置条数的2倍，最少10条，但不超过硬上限）
-                        max_cache_size = min(
-                            max(10, self.duplicate_filter_check_count * 2),
-                            self._DUPLICATE_CACHE_SIZE_LIMIT,
-                        )
-                        if len(self.recent_replies_cache[chat_id]) > max_cache_size:
-                            # 丢弃最旧的消息，保留最新的
-                            self.recent_replies_cache[chat_id] = (
-                                self.recent_replies_cache[chat_id][-max_cache_size:]
-                            )
-                except Exception:
-                    pass
             elif is_duplicate_blocked:
                 logger.info(
                     f"[消息发送后] 会话 {chat_id} - 跳过AI消息保存（重复消息已拦截），继续保存用户消息"
@@ -11727,28 +12297,7 @@ class ChatPlus(Star):
             message_to_save = ""
             smart_batch_messages = self._smart_batch_snapshots.pop(message_id, [])
 
-            # 优先使用缓存快照（并发安全）
-            last_cached = self._message_cache_snapshots.pop(message_id, None)
-            if not last_cached:
-                # 🔧 修复：不再使用 pending_messages_cache[-1]（可能取到错误的消息）
-                # 改为按 message_id 精确匹配查找，避免消息追踪错误
-                if chat_id in self.pending_messages_cache:
-                    for cached_msg in reversed(self.pending_messages_cache[chat_id]):
-                        if (
-                            isinstance(cached_msg, dict)
-                            and cached_msg.get("message_id") == message_id
-                        ):
-                            last_cached = cached_msg
-                            logger.warning(
-                                "[消息发送后] ⚠️ 从共享缓存按message_id精确匹配获取消息"
-                            )
-                            break
-                if not last_cached:
-                    # 最终回退：从event提取（下方的 if not message_to_save 分支会处理）
-                    logger.warning(
-                        "[消息发送后] ⚠️ 缓存快照和共享缓存均未找到匹配消息，将从event提取"
-                    )
-
+            # last_cached 已在前面（窗口追加标记之前）获取，此处直接使用
             if (
                 last_cached
                 and isinstance(last_cached, dict)
@@ -11798,16 +12347,34 @@ class ChatPlus(Star):
                     )
                     if isinstance(last_cached, dict)
                     else "",
+                    poke_trace_text=last_cached.get("poke_trace_text", "")
+                    if isinstance(last_cached, dict)
+                    else "",
+                    include_environment_info=self.include_environment_info,
+                    group_id=last_cached.get("group_id", "")
+                    if isinstance(last_cached, dict)
+                    else "",
+                    group_name=last_cached.get("group_name", "")
+                    if isinstance(last_cached, dict)
+                    else "",
+                    group_role=last_cached.get("group_role", "")
+                    if isinstance(last_cached, dict)
+                    else "",
                 )
 
                 # 清理系统提示（保存前过滤）
-                message_to_save = MessageCleaner.clean_message(message_to_save)
+                cleaned_message_to_save = MessageCleaner.clean_message(message_to_save)
+                message_to_save = (
+                    cleaned_message_to_save
+                    if cleaned_message_to_save != ""
+                    else message_to_save
+                )
 
                 # 强制日志：添加元数据后的内容
                 logger.info(f"🟡 [官方保存-加元数据后] 内容: {message_to_save[:150]}")
 
             # 如果缓存中没有，尝试从当前消息提取
-            if not message_to_save:
+            if message_to_save == "":
                 logger.warning(
                     "[消息发送后] ⚠️ 缓存中无消息，从event提取消息（不应该发生）"
                 )
@@ -11825,7 +12392,7 @@ class ChatPlus(Star):
                     if isinstance(last_cached, dict)
                     else ""
                 )
-                if processed:
+                if processed != "":
                     message_to_save = MessageProcessor.add_metadata_to_message(
                         event,
                         processed,
@@ -11843,14 +12410,26 @@ class ChatPlus(Star):
                             else False
                         ),
                         persistent_poke_event_text=_fb_poke_text,
+                        poke_trace_text=last_cached.get("poke_trace_text", "")
+                        if isinstance(last_cached, dict)
+                        else "",
+                        include_environment_info=self.include_environment_info,
+                        group_role=last_cached.get("group_role", "")
+                        if isinstance(last_cached, dict)
+                        else "",
                     )
                     # 清理系统提示（保存前过滤）
-                    message_to_save = MessageCleaner.clean_message(message_to_save)
+                    cleaned_message_to_save = MessageCleaner.clean_message(message_to_save)
+                    message_to_save = (
+                        cleaned_message_to_save
+                        if cleaned_message_to_save != ""
+                        else message_to_save
+                    )
                     logger.info(
                         f"[消息发送后] 从event提取的消息: {message_to_save[:200]}..."
                     )
 
-            if not message_to_save:
+            if message_to_save == "":
                 logger.warning("[消息发送后] 无法获取用户消息，跳过官方保存")
                 return
 
@@ -11944,10 +12523,8 @@ class ChatPlus(Star):
             )
 
             for _smart_msg in smart_batch_messages:
-                _smart_content = ContextManager._content_to_safe_text(
-                    _smart_msg.get("content", "")
-                )
-                if not _smart_content:
+                _smart_content = self._build_smart_follower_save_content(_smart_msg)
+                if _smart_content == "":
                     continue
                 _smart_trigger = (
                     "keyword"
@@ -11970,11 +12547,21 @@ class ChatPlus(Star):
                     persistent_poke_event_text=_smart_msg.get(
                         "persistent_poke_event_text", ""
                     ),
+                    poke_trace_text=_smart_msg.get("poke_trace_text", ""),
+                    include_environment_info=self.include_environment_info,
+                    group_id=_smart_msg.get("group_id", ""),
+                    group_name=_smart_msg.get("group_name", ""),
+                    group_role=_smart_msg.get("group_role", ""),
                 )
-                _smart_message_to_save = MessageCleaner.clean_message(
+                _cleaned_smart_message = MessageCleaner.clean_message(
                     _smart_message_to_save
                 )
-                if _smart_message_to_save:
+                _smart_message_to_save = (
+                    _cleaned_smart_message
+                    if _cleaned_smart_message != ""
+                    else _smart_message_to_save
+                )
+                if _smart_message_to_save != "":
                     cached_messages_to_convert.append(
                         {
                             "role": "user",
@@ -11984,6 +12571,7 @@ class ChatPlus(Star):
                             "message_timestamp": _smart_msg.get("message_timestamp")
                             or _smart_msg.get("timestamp"),
                             "message_id": _smart_msg.get("message_id", ""),
+                            "source_event_id": _smart_msg.get("source_event_id", ""),
                             "image_urls": _smart_msg.get("image_urls", []),
                         }
                     )
@@ -12018,17 +12606,29 @@ class ChatPlus(Star):
                 message_to_save,  # 当前用户消息（已添加时间戳和发送者信息）
                 bot_to_save,  # AI回复
                 self.context,
+                user_image_urls=last_cached.get("image_urls", [])
+                if isinstance(last_cached, dict)
+                else [],
             )
 
             reply_trigger_type = "normal"
             cached_is_at_message = False
             cached_has_trigger_keyword = False
             phase2_window_message_count = 0
+            phase2_sender_id = str(event.get_sender_id())
+            phase2_token = 0
+            phase2_merge_group_id = self._get_smart_merge_group_id(last_cached)
             if last_cached and isinstance(last_cached, dict):
                 cached_is_at_message = bool(last_cached.get("is_at_message"))
                 cached_has_trigger_keyword = bool(
                     last_cached.get("has_trigger_keyword")
                 )
+                phase2_sender_id = str(
+                    last_cached.get("gww_reply_sender_id")
+                    or last_cached.get("sender_id")
+                    or event.get_sender_id()
+                )
+                phase2_token = int(last_cached.get("gww_reply_token") or 0)
                 if cached_has_trigger_keyword:
                     reply_trigger_type = "keyword"
                 elif cached_is_at_message:
@@ -12051,6 +12651,7 @@ class ChatPlus(Star):
                     current_msg_timestamp=current_msg_timestamp,
                     processing_msg_ids=processing_msg_ids,
                     proactive_processing=proactive_processing,
+                    saved_messages=cached_messages_to_convert,
                 )
 
                 # 🆕 Phase-2: 保存窗口缓冲消息（在AI回复之后）
@@ -12059,6 +12660,9 @@ class ChatPlus(Star):
                         self.cache_manager.prepare_window_buffered_for_save(
                             chat_id=chat_id,
                             processing_msg_ids=processing_msg_ids,
+                            sender_id=phase2_sender_id,
+                            token=phase2_token,
+                            merge_group_id=phase2_merge_group_id,
                         )
                     )
                     phase2_window_message_count = len(window_buffered_to_convert or [])
@@ -12068,10 +12672,12 @@ class ChatPlus(Star):
                         )
                         # 收集待保存消息的ID，用于精确清除
                         wb_saved_msg_ids = set()
-                        for wb_msg in self.cache_manager.get_window_buffered_messages(
-                            chat_id
-                        ):
-                            msg_id = wb_msg.get("message_id")
+                        for wb_msg in window_buffered_to_convert:
+                            msg_id = (
+                                wb_msg.get("message_id")
+                                if isinstance(wb_msg, dict)
+                                else None
+                            )
                             if msg_id:
                                 wb_saved_msg_ids.add(msg_id)
 
@@ -12084,7 +12690,11 @@ class ChatPlus(Star):
                         )
                         if phase2_success:
                             self.cache_manager.clear_window_buffered_cache(
-                                chat_id, saved_msg_ids=wb_saved_msg_ids
+                                chat_id,
+                                saved_msg_ids=wb_saved_msg_ids,
+                                sender_id=phase2_sender_id,
+                                token=phase2_token,
+                                merge_group_id=phase2_merge_group_id,
                             )
                             self._smart_batch_snapshots.pop(message_id, None)
                             logger.info("[消息发送后] Phase-2: ✅ 窗口缓冲消息已转正")
@@ -12108,7 +12718,7 @@ class ChatPlus(Star):
                 elif phase2_window_message_count > 0:
                     reply_target_confidence = "medium"
 
-                if not is_private and event.get_sender_id():
+                if bot_to_save and not is_private and event.get_sender_id():
                     chat_key_for_reply_target = ProbabilityManager.get_chat_key(
                         platform_name, is_private, chat_id
                     )
@@ -12160,6 +12770,21 @@ class ChatPlus(Star):
 
         except Exception as e:
             logger.error(f"[消息发送后] 保存AI回复时发生错误: {e}", exc_info=True)
+        finally:
+            if _normal_owner_registered and _normal_owner_chat_id is not None:
+                try:
+                    async with self.concurrent_lock:
+                        owner = self._chat_flow_owners.get(_normal_owner_chat_id)
+                        if (
+                            owner
+                            and owner.get("owner") == "normal"
+                            and owner.get("processing_id") == _normal_owner_message_id
+                        ):
+                            self._chat_flow_owners.pop(_normal_owner_chat_id, None)
+                except Exception as _owner_cleanup_err:
+                    logger.warning(
+                        f"[消息发送后] 清理 normal flow owner 失败（降级继续）: {_owner_cleanup_err}"
+                    )
 
     async def _save_user_messages_on_duplicate_block(
         self, event: AstrMessageEvent, message_id: str
@@ -12175,8 +12800,7 @@ class ChatPlus(Star):
             message_id: 消息唯一ID
         """
         try:
-            is_private = event.is_private_chat()
-            chat_id = event.get_group_id() if not is_private else event.get_sender_id()
+            chat_id = state_id(event)
             # 获取用户消息缓存快照
             last_cached = self._message_cache_snapshots.pop(message_id, None)
             smart_batch_messages = self._smart_batch_snapshots.pop(message_id, [])
@@ -12217,17 +12841,34 @@ class ChatPlus(Star):
                 persistent_poke_event_text=last_cached.get(
                     "persistent_poke_event_text", ""
                 ),
+                poke_trace_text=last_cached.get("poke_trace_text", ""),
+                include_environment_info=self.include_environment_info,
+                group_id=last_cached.get("group_id", ""),
+                group_name=last_cached.get("group_name", ""),
+                group_role=last_cached.get("group_role", ""),
             )
 
             # 清理系统提示
-            message_to_save = MessageCleaner.clean_message(message_to_save)
+            cleaned_message_to_save = MessageCleaner.clean_message(message_to_save)
+            message_to_save = (
+                cleaned_message_to_save
+                if cleaned_message_to_save != ""
+                else message_to_save
+            )
 
-            if not message_to_save:
+            if message_to_save == "":
                 return
 
             # 准备缓存消息转正
             current_msg_timestamp = last_cached.get("timestamp")
             current_msg_id = last_cached.get("message_id")
+            phase2_sender_id = str(
+                last_cached.get("gww_reply_sender_id")
+                or last_cached.get("sender_id")
+                or event.get_sender_id()
+            )
+            phase2_token = int(last_cached.get("gww_reply_token") or 0)
+            phase2_merge_group_id = self._get_smart_merge_group_id(last_cached)
 
             async with self.concurrent_lock:
                 processing_msg_ids = set(self.processing_sessions.keys())
@@ -12248,10 +12889,8 @@ class ChatPlus(Star):
             )
 
             for _smart_msg in smart_batch_messages:
-                _smart_content = ContextManager._content_to_safe_text(
-                    _smart_msg.get("content", "")
-                )
-                if not _smart_content:
+                _smart_content = self._build_smart_follower_save_content(_smart_msg)
+                if _smart_content == "":
                     continue
                 _smart_trigger = (
                     "keyword"
@@ -12274,11 +12913,21 @@ class ChatPlus(Star):
                     persistent_poke_event_text=_smart_msg.get(
                         "persistent_poke_event_text", ""
                     ),
+                    poke_trace_text=_smart_msg.get("poke_trace_text", ""),
+                    include_environment_info=self.include_environment_info,
+                    group_id=_smart_msg.get("group_id", ""),
+                    group_name=_smart_msg.get("group_name", ""),
+                    group_role=_smart_msg.get("group_role", ""),
                 )
-                _smart_message_to_save = MessageCleaner.clean_message(
+                _cleaned_smart_message = MessageCleaner.clean_message(
                     _smart_message_to_save
                 )
-                if _smart_message_to_save:
+                _smart_message_to_save = (
+                    _cleaned_smart_message
+                    if _cleaned_smart_message != ""
+                    else _smart_message_to_save
+                )
+                if _smart_message_to_save != "":
                     cached_messages_to_convert.append(
                         {
                             "role": "user",
@@ -12288,6 +12937,7 @@ class ChatPlus(Star):
                             "message_timestamp": _smart_msg.get("message_timestamp")
                             or _smart_msg.get("timestamp"),
                             "message_id": _smart_msg.get("message_id", ""),
+                            "source_event_id": _smart_msg.get("source_event_id", ""),
                             "image_urls": _smart_msg.get("image_urls", []),
                         }
                     )
@@ -12299,6 +12949,9 @@ class ChatPlus(Star):
                 message_to_save,
                 None,  # bot_message=None，不保存AI回复
                 self.context,
+                user_image_urls=last_cached.get("image_urls", [])
+                if isinstance(last_cached, dict)
+                else [],
             )
 
             if success:
@@ -12309,6 +12962,7 @@ class ChatPlus(Star):
                     current_msg_timestamp=current_msg_timestamp,
                     processing_msg_ids=processing_msg_ids,
                     proactive_processing=proactive_processing,
+                    saved_messages=cached_messages_to_convert,
                 )
 
                 # Phase-2: 保存窗口缓冲消息
@@ -12317,14 +12971,19 @@ class ChatPlus(Star):
                         self.cache_manager.prepare_window_buffered_for_save(
                             chat_id=chat_id,
                             processing_msg_ids=processing_msg_ids,
+                            sender_id=phase2_sender_id,
+                            token=phase2_token,
+                            merge_group_id=phase2_merge_group_id,
                         )
                     )
                     if window_buffered_to_convert:
                         wb_saved_msg_ids = set()
-                        for wb_msg in self.cache_manager.get_window_buffered_messages(
-                            chat_id
-                        ):
-                            msg_id = wb_msg.get("message_id")
+                        for wb_msg in window_buffered_to_convert:
+                            msg_id = (
+                                wb_msg.get("message_id")
+                                if isinstance(wb_msg, dict)
+                                else None
+                            )
                             if msg_id:
                                 wb_saved_msg_ids.add(msg_id)
 
@@ -12337,7 +12996,11 @@ class ChatPlus(Star):
                         )
                         if phase2_success:
                             self.cache_manager.clear_window_buffered_cache(
-                                chat_id, saved_msg_ids=wb_saved_msg_ids
+                                chat_id,
+                                saved_msg_ids=wb_saved_msg_ids,
+                                sender_id=phase2_sender_id,
+                                token=phase2_token,
+                                merge_group_id=phase2_merge_group_id,
                             )
                             self._smart_batch_snapshots.pop(message_id, None)
                 except Exception as phase2_err:
@@ -12353,127 +13016,71 @@ class ChatPlus(Star):
             )
 
     def _detect_desktop_mode(self, config) -> bool:
-        """
-        多重策略检测是否运行在 AstrBot 桌面端环境。
-
-        检测策略（desktop_mode 配置项）：
-        - "auto"：按优先级自动检测 → ①环境变量 ②路径特征 ③进程树
-        - "force_desktop"：强制桌面端模式
-        - "force_standard"：强制标准版模式
-
-        自动检测成功后会将检测依据写入 desktop_detected_env 配置项，
-        供用户和 Web 面板查看。
-        """
-        mode = self.desktop_mode_setting
-
-        if mode == "force_desktop":
-            logger.info(
-                "🖥️ [桌面端] 用户强制配置为桌面端模式（desktop_mode=force_desktop）"
-            )
-            return True
-        if mode == "force_standard":
-            logger.info(
-                "🖥️ [桌面端] 用户强制配置为标准版模式（desktop_mode=force_standard）"
-            )
-            return False
-
-        # === auto 模式：多重检测 ===
-        detected_reason = ""
-
-        # 检测方法 ①：环境变量（最可靠）
+        """分开记录实际启动标记与用户选择，避免把普通部署的路径当作桌面证据。"""
         if os.environ.get("ASTRBOT_DESKTOP_CLIENT") == "1":
-            detected_reason = "env:ASTRBOT_DESKTOP_CLIENT=1"
-
-        # 检测方法 ②：数据根目录特征（~/.astrbot 是桌面端默认路径）
-        if not detected_reason:
-            astrbot_root = os.environ.get("ASTRBOT_ROOT", "")
-            if astrbot_root:
-                from pathlib import Path
-
-                try:
-                    home = Path.home()
-                    root_path = Path(astrbot_root).resolve()
-                    expected = (home / ".astrbot").resolve()
-                    if root_path == expected:
-                        detected_reason = f"path:ASTRBOT_ROOT={astrbot_root}"
-                except Exception:
-                    pass
-
-        # 检测方法 ③：ASTRBOT_WEBUI_DIR 环境变量（桌面端打包模式特有）
-        if not detected_reason:
-            webui_dir = os.environ.get("ASTRBOT_WEBUI_DIR", "")
-            if webui_dir and "resources" in webui_dir.replace("\\", "/").lower():
-                detected_reason = f"env:ASTRBOT_WEBUI_DIR={webui_dir}"
-
-        # 检测方法 ④：PYTHONNOUSERSITE（桌面端打包模式设置此变量隔离环境）
-        if not detected_reason:
-            if os.environ.get("PYTHONNOUSERSITE") == "1" and os.environ.get(
-                "ASTRBOT_ROOT"
-            ):
-                detected_reason = "env:PYTHONNOUSERSITE=1+ASTRBOT_ROOT"
-
-        is_desktop = bool(detected_reason)
-
-        # 将检测结果写入配置（供 Web 面板展示和用户查看）
-        try:
-            config["desktop_detected_env"] = detected_reason or "none"
-            config.save_config()
-        except Exception:
-            pass  # 配置写入失败不影响运行
-
-        if is_desktop:
-            logger.info(
-                "🖥️ [桌面端] 自动检测到桌面端环境（依据：%s）",
-                detected_reason,
-            )
+            reason = "env:ASTRBOT_DESKTOP_CLIENT=1"
+        elif os.environ.get("ASTRBOT_DESKTOP_MANAGED") == "1":
+            reason = "env:ASTRBOT_DESKTOP_MANAGED=1"
         else:
-            logger.debug("🖥️ [桌面端] 自动检测：未检测到桌面端环境")
+            reason = "none"
 
+        # 强制模式也刷新实际依据。磁盘只在结果变化时写入，面板优先显示当前值。
+        self.desktop_detected_env = reason
+        if config.get("desktop_detected_env") != reason:
+            try:
+                config["desktop_detected_env"] = reason
+                config.save_config()
+            except Exception:
+                logger.warning("桌面端识别结果未能写回配置，当前运行状态不受影响")
+
+        mode = self.desktop_mode_setting
+        if mode == "force_desktop":
+            is_desktop = True
+        elif mode == "force_standard":
+            is_desktop = False
+        else:
+            is_desktop = reason != "none"
+        if is_desktop or mode == "force_standard":
+            label = "桌面端" if is_desktop else "标准版"
+            logger.info(f"Chat Plus 环境识别为{label}，模式 {mode}，启动标记 {reason}")
         return is_desktop
 
     def _is_enabled(self, event: AstrMessageEvent) -> bool:
-        """
-        检查当前群组是否启用插件
-
-        判断逻辑：
-        - 私聊直接返回False（不处理）
-        - enabled_groups为空则全部群聊启用
-        - enabled_groups有值则仅列表内的群启用
-
-        Args:
-            event: 消息事件对象
-
-        Returns:
-            True=启用，False=未启用
-        """
-        # 只处理群消息,不处理私聊
-        if event.is_private_chat():
-            if self.debug_mode:
-                logger.info("插件不处理私聊消息")
+        """所有群聊入口先检查同一策略，私聊由独立开关控制。"""
+        if self._retired or not self.enable_group_chat or event.is_private_chat():
             return False
+        return self.group_policy.allows(event.get_group_id(), event.unified_msg_origin)
 
-        # 获取启用的群组列表
-        enabled_groups = self.enabled_groups
+    def _record_chat_platform_meta(self, event: AstrMessageEvent) -> None:
+        """记录群聊 chat_key 对应的平台实例信息，供无 event 的后台任务兜底使用。"""
+        try:
+            if event.is_private_chat():
+                return
+            chat_id = state_id(event)
+            platform_name = event.get_platform_name()
+            platform_id = event.get_platform_id()
+            if not chat_id or not platform_name or not platform_id:
+                return
 
-        if self.debug_mode:
-            logger.info(f"当前配置的启用群组列表: {enabled_groups}")
+            chat_key = ProbabilityManager.get_chat_key(platform_name, False, chat_id)
+            self._chat_key_platform_meta[chat_key] = {
+                "platform_name": platform_name,
+                "platform_id": platform_id,
+                "chat_id": chat_id,
+                "origin": str(event.unified_msg_origin),
+                "self_id": str(event.get_self_id() or ""),
+                "is_private": False,
+                "updated_at": time.time(),
+            }
 
-        # 如果列表为空,则在所有群聊中启用
-        if not enabled_groups or len(enabled_groups) == 0:
+            if len(self._chat_key_platform_meta) > 500:
+                cutoff = time.time() - 7 * 24 * 3600
+                for key, value in list(self._chat_key_platform_meta.items()):
+                    if value.get("updated_at", 0) < cutoff:
+                        self._chat_key_platform_meta.pop(key, None)
+        except Exception as e:
             if self.debug_mode:
-                logger.info("未配置群组列表,在所有群聊中启用")
-            return True
-
-        # 如果列表不为空,检查当前群组是否在列表中
-        group_id = event.get_group_id()
-        if group_id in enabled_groups:
-            if self.debug_mode:
-                logger.info(f"群组 {group_id} 在启用列表中")
-            return True
-        else:
-            if self.debug_mode:
-                logger.info(f"群组 {group_id} 未在启用列表中")
-            return False
+                logger.warning(f"[平台映射] 记录 chat_key 平台实例失败: {e}")
 
     def _is_poke_enabled_in_group(self, chat_id: str) -> bool:
         """
@@ -12494,8 +13101,8 @@ class ChatPlus(Star):
             return True
 
         # 检查当前群组是否在白名单中
-        chat_id_str = str(chat_id)
-        if chat_id_str in self.poke_enabled_groups:
+        chat_id_str = raw_id(chat_id)
+        if chat_id_str in {str(value).strip() for value in self.poke_enabled_groups}:
             if self.debug_mode:
                 logger.info(
                     f"【戳一戳白名单】群组 {chat_id} 在白名单中，允许戳一戳功能"
@@ -12580,9 +13187,32 @@ class ChatPlus(Star):
                         else:
                             continue
 
-                        # 截断过长参数
-                        if len(func_args) > 200:
-                            func_args = func_args[:200] + "..."
+                        # 处理工具参数：根据配置决定是否省略/截断/完整保存
+                        max_args_len = self.tool_call_max_args_length
+                        # 配置值校验与降级处理
+                        if not isinstance(max_args_len, int):
+                            logger.warning(
+                                f"[工具调用记录] tool_call_max_args_length 配置值无效: {max_args_len}，降级到默认值 5000"
+                            )
+                            max_args_len = 5000
+
+                        if max_args_len == 0:
+                            # 0 = 完全省略参数，使用占位符
+                            func_args = "(参数已省略)"
+                        elif max_args_len == -1:
+                            # -1 = 不限制，保留完整参数
+                            pass  # func_args 保持原值
+                        elif max_args_len > 0:
+                            # 正数 = 截断到指定长度
+                            if len(func_args) > max_args_len:
+                                func_args = func_args[:max_args_len] + "..."
+                        else:
+                            # 负数但不是-1，降级到默认行为
+                            logger.warning(
+                                f"[工具调用记录] tool_call_max_args_length 配置值无效: {max_args_len}，降级到默认值 5000"
+                            )
+                            if len(func_args) > 5000:
+                                func_args = func_args[:5000] + "..."
 
                         # 获取对应工具结果
                         result_preview = ""
@@ -12606,9 +13236,32 @@ class ChatPlus(Star):
                             elif result_content is not None:
                                 result_preview = str(result_content)
 
-                            # 截断过长结果
-                            if len(result_preview) > 500:
-                                result_preview = result_preview[:500] + "..."
+                            # 处理工具结果：根据配置决定是否省略/截断/完整保存
+                            max_result_len = self.tool_call_max_result_length
+                            # 配置值校验与降级处理
+                            if not isinstance(max_result_len, int):
+                                logger.warning(
+                                    f"[工具调用记录] tool_call_max_result_length 配置值无效: {max_result_len}，降级到默认值 10000"
+                                )
+                                max_result_len = 10000
+
+                            if max_result_len == 0:
+                                # 0 = 完全省略结果，使用占位符
+                                result_preview = "(结果已省略)"
+                            elif max_result_len == -1:
+                                # -1 = 不限制，保留完整结果
+                                pass  # result_preview 保持原值
+                            elif max_result_len > 0:
+                                # 正数 = 截断到指定长度
+                                if len(result_preview) > max_result_len:
+                                    result_preview = result_preview[:max_result_len] + "..."
+                            else:
+                                # 负数但不是-1，降级到默认行为
+                                logger.warning(
+                                    f"[工具调用记录] tool_call_max_result_length 配置值无效: {max_result_len}，降级到默认值 10000"
+                                )
+                                if len(result_preview) > 10000:
+                                    result_preview = result_preview[:10000] + "..."
 
                         result_preview = result_preview.strip()
                         if result_preview:
@@ -12635,16 +13288,69 @@ class ChatPlus(Star):
             logger.warning(f"[工具调用交错] 构建失败: {e}", exc_info=True)
             return ""
 
+    async def _build_identity_save_prefix(self, event: AstrMessageEvent, group_id: str = "") -> str:
+        """
+        构建保存 AI 回复时的身份信息前缀（用于附加到回复文本前面）。
+
+        仅在 enable_identity_prompt 和 identity_prompt_save_to_history 都开启时生效。
+        """
+        try:
+            if not self.enable_identity_prompt:
+                return ""
+            if not self.identity_prompt_save_to_history:
+                return ""
+            _self_id_str = str(event.get_self_id() or "")
+            _self_name_i = await IdentityPromptBuilder.resolve_self_name_async(event)
+            _gid_i = group_id or str(event.get_group_id() or "")
+            _save_mode = self.identity_prompt_save_group_mode
+            # 同步解析群名（仅在 with_group 模式下尝试）
+            _gname_i = None
+            if _save_mode == "with_group":
+                try:
+                    msg_obj = getattr(event, "message_obj", None)
+                    if msg_obj is not None:
+                        group = getattr(msg_obj, "group", None)
+                        if group is not None:
+                            gn = getattr(group, "group_name", None)
+                            if gn and str(gn).strip():
+                                _gname_i = str(gn).strip()
+                except Exception:
+                    pass
+            # 🆕 解析 bot 自身的群角色
+            _save_role = ""
+            if self.enable_group_role_display:
+                try:
+                    if _gid_i and _self_id_str:
+                        _save_role = await GroupRoleResolver.resolve_role(
+                            event, _gid_i, _self_id_str
+                        )
+                except Exception:
+                    pass
+                if not _save_role:
+                    _save_role = "身份解析失败"
+            return IdentityPromptBuilder.build_save_prefix(
+                self_name=_self_name_i,
+                self_id=_self_id_str,
+                group_name=_gname_i,
+                group_id=_gid_i,
+                save_group_mode=_save_mode,
+                group_role=_save_role,  # 🆕
+                log_prefix="[保存-身份前缀]",
+            )
+        except Exception:
+            return ""
+
     async def _finalize_bot_reply_save(self, event: AstrMessageEvent, message_id: str):
         """
         🔧 多轮工具调用支持：在agent完成但无最终文本时，保存之前累积的回复
 
         当AI先说话再调用工具，但工具直接返回结果（agent完成时无最终文本输出），
-        需要在 on_llm_response 中调用此方法保存之前累积的所有中间回复文本。
+        在 Agent 结束或管线交还控制权时保存已确认发出的回复文本。
         """
+        _normal_owner_chat_id = None
+        _normal_owner_registered = False
         try:
-            is_private = event.is_private_chat()
-            chat_id = event.get_group_id() if not is_private else event.get_sender_id()
+            chat_id = state_id(event)
 
             accumulated_texts = self._pending_bot_replies.pop(message_id, [])
             if not accumulated_texts:
@@ -12681,27 +13387,25 @@ class ChatPlus(Star):
                     bot_reply_to_save = interleaved_reply
                 logger.info("[工具调用] 兜底保存: 已构建交错排列的工具调用记录")
 
+            # 身份提示：附加保存前缀
+            _id_save_prefix2 = await self._build_identity_save_prefix(event, str(event.get_group_id() or ""))
+            if _id_save_prefix2 and bot_reply_to_save:
+                bot_reply_to_save = _id_save_prefix2 + bot_reply_to_save
+
             # 保存AI回复到官方存储
             await ContextManager.save_bot_message(
                 event, bot_reply_to_save, self.context, skip_custom_storage=True
             )
 
             # 记录到最近回复缓存（用于去重）
-            try:
-                if chat_id not in self.recent_replies_cache:
-                    self.recent_replies_cache[chat_id] = []
-                self.recent_replies_cache[chat_id].append(
-                    {"content": original_bot_reply_text, "timestamp": time.time()}
-                )
-            except Exception:
-                pass
-
-            # 清理 raw_reply_cache
-            if hasattr(self, "raw_reply_cache"):
-                self.raw_reply_cache.pop(message_id, None)
-
-            # 清理session并保存用户消息到官方系统
             async with self.concurrent_lock:
+                self._chat_flow_owners[chat_id] = {
+                    "owner": "normal",
+                    "processing_id": message_id,
+                    "started_at": time.time(),
+                }
+                _normal_owner_chat_id = chat_id
+                _normal_owner_registered = True
                 self.processing_sessions.pop(message_id, None)
                 self._agent_done_flags.discard(message_id)
 
@@ -12742,10 +13446,28 @@ class ChatPlus(Star):
                     )
                     if isinstance(last_cached, dict)
                     else "",
+                    poke_trace_text=last_cached.get("poke_trace_text", "")
+                    if isinstance(last_cached, dict)
+                    else "",
+                    include_environment_info=self.include_environment_info,
+                    group_id=last_cached.get("group_id", "")
+                    if isinstance(last_cached, dict)
+                    else "",
+                    group_name=last_cached.get("group_name", "")
+                    if isinstance(last_cached, dict)
+                    else "",
+                    group_role=last_cached.get("group_role", "")
+                    if isinstance(last_cached, dict)
+                    else "",
                 )
-                message_to_save = MessageCleaner.clean_message(message_to_save)
+                cleaned_message_to_save = MessageCleaner.clean_message(message_to_save)
+                message_to_save = (
+                    cleaned_message_to_save
+                    if cleaned_message_to_save != ""
+                    else message_to_save
+                )
 
-            if not message_to_save:
+            if message_to_save == "":
                 processed = MessageCleaner.extract_raw_message_from_event(
                     event, self_id=str(event.get_self_id())
                 )
@@ -12754,7 +13476,7 @@ class ChatPlus(Star):
                     if isinstance(last_cached, dict)
                     else None
                 )
-                if processed:
+                if processed != "":
                     message_to_save = MessageProcessor.add_metadata_to_message(
                         event,
                         processed,
@@ -12776,16 +13498,28 @@ class ChatPlus(Star):
                         )
                         if isinstance(last_cached, dict)
                         else "",
+                        poke_trace_text=last_cached.get("poke_trace_text", "")
+                        if isinstance(last_cached, dict)
+                        else "",
+                        include_environment_info=self.include_environment_info,
+                        group_role=last_cached.get("group_role", "")
+                        if isinstance(last_cached, dict)
+                        else "",
                     )
-                    message_to_save = MessageCleaner.clean_message(message_to_save)
+                    cleaned_message_to_save = MessageCleaner.clean_message(
+                        message_to_save
+                    )
+                    message_to_save = (
+                        cleaned_message_to_save
+                        if cleaned_message_to_save != ""
+                        else message_to_save
+                    )
 
-            if message_to_save:
+            if message_to_save != "":
                 extra_cached_messages = []
                 for _smart_msg in smart_batch_messages:
-                    _smart_content = ContextManager._content_to_safe_text(
-                        _smart_msg.get("content", "")
-                    )
-                    if not _smart_content:
+                    _smart_content = self._build_smart_follower_save_content(_smart_msg)
+                    if _smart_content == "":
                         continue
                     _trigger_type = (
                         "keyword"
@@ -12811,11 +13545,21 @@ class ChatPlus(Star):
                         persistent_poke_event_text=_smart_msg.get(
                             "persistent_poke_event_text", ""
                         ),
+                        poke_trace_text=_smart_msg.get("poke_trace_text", ""),
+                        include_environment_info=self.include_environment_info,
+                        group_id=_smart_msg.get("group_id", ""),
+                        group_name=_smart_msg.get("group_name", ""),
+                        group_role=_smart_msg.get("group_role", ""),
                     )
-                    _smart_message_to_save = MessageCleaner.clean_message(
+                    _cleaned_smart_message = MessageCleaner.clean_message(
                         _smart_message_to_save
                     )
-                    if _smart_message_to_save:
+                    _smart_message_to_save = (
+                        _cleaned_smart_message
+                        if _cleaned_smart_message != ""
+                        else _smart_message_to_save
+                    )
+                    if _smart_message_to_save != "":
                         extra_cached_messages.append(
                             {
                                 "role": "user",
@@ -12827,6 +13571,7 @@ class ChatPlus(Star):
                                 "message_timestamp": _smart_msg.get("message_timestamp")
                                 or _smart_msg.get("timestamp"),
                                 "message_id": _smart_msg.get("message_id", ""),
+                                "source_event_id": _smart_msg.get("source_event_id", ""),
                                 "image_urls": _smart_msg.get("image_urls", []),
                             }
                         )
@@ -12837,58 +13582,88 @@ class ChatPlus(Star):
                     message_to_save,
                     bot_reply_to_save,
                     self.context,
+                    user_image_urls=last_cached.get("image_urls", [])
+                    if isinstance(last_cached, dict)
+                    else [],
                 )
+
+                try:
+                    _last_cached_for_phase2 = (
+                        last_cached if isinstance(last_cached, dict) else {}
+                    )
+                    phase2_sender_id = str(
+                        _last_cached_for_phase2.get("gww_reply_sender_id")
+                        or _last_cached_for_phase2.get("sender_id")
+                        or event.get_sender_id()
+                    )
+                    phase2_token = int(
+                        _last_cached_for_phase2.get("gww_reply_token") or 0
+                    )
+                    phase2_merge_group_id = self._get_smart_merge_group_id(
+                        _last_cached_for_phase2
+                    )
+                    window_buffered_to_convert = (
+                        self.cache_manager.prepare_window_buffered_for_save(
+                            chat_id=chat_id,
+                            processing_msg_ids=set(),
+                            sender_id=phase2_sender_id,
+                            token=phase2_token,
+                            merge_group_id=phase2_merge_group_id,
+                        )
+                    )
+                    if window_buffered_to_convert:
+                        wb_saved_msg_ids = set()
+                        for wb_msg in window_buffered_to_convert:
+                            msg_id = (
+                                wb_msg.get("message_id")
+                                if isinstance(wb_msg, dict)
+                                else None
+                            )
+                            if msg_id:
+                                wb_saved_msg_ids.add(msg_id)
+
+                        phase2_success = await ContextManager.save_to_official_conversation_with_cache(
+                            event,
+                            window_buffered_to_convert,
+                            None,
+                            None,
+                            self.context,
+                        )
+                        if phase2_success:
+                            self.cache_manager.clear_window_buffered_cache(
+                                chat_id,
+                                saved_msg_ids=wb_saved_msg_ids,
+                                sender_id=phase2_sender_id,
+                                token=phase2_token,
+                                merge_group_id=phase2_merge_group_id,
+                            )
+                except Exception as phase2_err:
+                    logger.warning(
+                        f"[_finalize_bot_reply_save] Phase-2 窗口缓冲消息处理异常: {phase2_err}"
+                    )
 
             self._saved_messages[message_id] = time.time()
 
         except Exception as e:
             logger.error(f"[_finalize_bot_reply_save] 保存失败: {e}", exc_info=True)
+        finally:
+            if _normal_owner_registered and _normal_owner_chat_id is not None:
+                try:
+                    async with self.concurrent_lock:
+                        owner = self._chat_flow_owners.get(_normal_owner_chat_id)
+                        if (
+                            owner
+                            and owner.get("owner") == "normal"
+                            and owner.get("processing_id") == message_id
+                        ):
+                            self._chat_flow_owners.pop(_normal_owner_chat_id, None)
+                except Exception as _owner_cleanup_err:
+                    logger.warning(
+                        f"[_finalize_bot_reply_save] 清理 normal flow owner 失败（降级继续）: {_owner_cleanup_err}"
+                    )
 
     def _build_source_event_id(self, event: AstrMessageEvent) -> str:
-        """构建平台重复推送识别ID；尽量稳定，但不误伤用户主动重复发言。"""
-        try:
-            cached = getattr(event, "_plugin_source_event_id", None)
-            if cached:
-                return cached
-
-            result_id = ""
-            if hasattr(event, "message_obj") and hasattr(
-                event.message_obj, "message_id"
-            ):
-                platform_msg_id = str(event.message_obj.message_id or "").strip()
-                if platform_msg_id:
-                    result_id = f"{event.get_platform_name()}_{platform_msg_id}"
-
-            if not result_id:
-                msg_ts = None
-                if hasattr(event, "message_obj") and hasattr(
-                    event.message_obj, "timestamp"
-                ):
-                    msg_ts = getattr(event.message_obj, "timestamp", None)
-                sender_id = event.get_sender_id() or ""
-                group_id = (
-                    event.get_group_id() if not event.is_private_chat() else "private"
-                )
-                content_outline = (
-                    event.get_message_outline() or event.get_message_str() or ""
-                )
-                content_outline = content_outline[:160]
-                hash_input = (
-                    f"{event.get_platform_name()}|{sender_id}|{group_id}|{msg_ts}|{content_outline}"
-                ).encode("utf-8", errors="ignore")
-                result_id = (
-                    f"fallback_source_{hashlib.md5(hash_input).hexdigest()[:20]}"
-                )
-
-            try:
-                event._plugin_source_event_id = result_id
-            except AttributeError:
-                pass
-            return result_id
-        except Exception as e:
-            return (
-                f"fallback_source_error_{hashlib.md5(str(e).encode()).hexdigest()[:12]}"
-            )
+        return source_id(event)
 
     def _get_processing_id(self, event: AstrMessageEvent) -> str:
         """获取插件内部处理实例ID；与平台重复推送识别ID解耦。"""
@@ -13032,14 +13807,16 @@ class ChatPlus(Star):
 
             # ========== 第一步：检查指令前缀 ==========
             if command_prefixes:
-                # 检查原始消息链中的第一个 Plain 组件
+                # 检查原始消息链中的第一个非空 Plain 组件
                 for component in original_messages:
                     if isinstance(component, Plain):
-                        # 获取第一个 Plain 组件的原始文本
+                        # 获取第一个非空 Plain 组件的原始文本
                         first_text = self._coerce_component_text(component.text).strip()
+                        if not first_text:
+                            continue
 
                         if self.debug_mode:
-                            logger.info(f"[前缀检测] 第一个Plain文本: '{first_text}'")
+                            logger.info(f"[前缀检测] 第一个非空 Plain 文本: '{first_text}'")
 
                         # 检查是否以任一指令前缀开头
                         for prefix in command_prefixes:
@@ -13050,7 +13827,7 @@ class ChatPlus(Star):
                                     )
                                 return True
 
-                        # 找到第一个 Plain 组件后就停止
+                        # 找到第一个非空 Plain 组件后就停止
                         break
 
             # ========== 第二步：检查完整指令字符串 ==========
@@ -13209,9 +13986,11 @@ class ChatPlus(Star):
                 for component in original_messages:
                     if isinstance(component, Plain):
                         first_text = self._coerce_component_text(component.text).strip()
+                        if not first_text:
+                            continue
                         if self.debug_mode:
                             logger.info(
-                                f"[私信前缀检测] 第一个Plain文本: '{first_text}'"
+                                f"[私信前缀检测] 第一个非空 Plain 文本: '{first_text}'"
                             )
                         for prefix in command_prefixes:
                             if prefix and first_text.startswith(prefix):
@@ -13464,117 +14243,18 @@ class ChatPlus(Star):
             return False
 
     def _should_ignore_at_others(self, event: AstrMessageEvent) -> bool:
-        """
-        检测是否应该忽略@他人的消息。
-
-        说明：
-        - 当前实现仍保留本地同步扫描/原始消息后备这套稳定链路，避免在关键过滤阶段
-          因异步解析失败影响原有功能。
-        - 多人@结构化解析目前由 `_check_mention_others()` 负责，后续如确认线上稳定，
-          可再考虑将此处进一步收敛到统一结构上；在此之前，先保持过滤逻辑独立稳定。
-        """
-        try:
-            # 检查是否启用了忽略@他人功能
-            if not self.enable_ignore_at_others:
-                return False
-
-            # 获取忽略模式
-            # 当前实现语义：
-            # - strict = 存在@他人且没有同时@AI时跳过
-            # - allow_with_bot = 存在@他人但也同时@AI时允许继续处理
-            ignore_mode = self.ignore_at_others_mode
-
-            # 获取机器人自己的ID
-            bot_id = event.get_self_id()
-
-            # 获取消息组件列表
-            messages = (
-                event.message_obj.message
-                if hasattr(event, "message_obj")
-                and hasattr(event.message_obj, "message")
-                else []
-            )
-            if not messages:
-                messages = []
-
-            has_at_others = False
-            has_at_bot = False
-
-            for component in messages:
-                if isinstance(component, At):
-                    mentioned_id = str(component.qq)
-
-                    # 检查是否@了机器人
-                    if mentioned_id == bot_id:
-                        has_at_bot = True
-                        if self.debug_mode:
-                            logger.info(f"[@他人检测] 检测到@机器人: ID={mentioned_id}")
-                    # 检查是否@了其他人（排除@全体成员）
-                    elif mentioned_id.lower() != "all":
-                        has_at_others = True
-                        mentioned_name = (
-                            component.name
-                            if hasattr(component, "name") and component.name
-                            else ""
-                        )
-                        if self.debug_mode:
-                            logger.info(
-                                f"[@他人检测] 检测到@其他人: ID={mentioned_id}, 名称={mentioned_name or '未知'}"
-                            )
-
-            # 如果消息链中未检测到任何At组件，尝试从原始消息数据中读取（后备方案）
-            # 处理 aiocqhttp 适配器因 get_group_member_info API 异常而丢弃 At 组件的情况
-            if not has_at_others and not has_at_bot:
-                raw_results = self._detect_at_from_raw_message(event, str(bot_id))
-                has_at_bot = raw_results.get("has_at_bot", False)
-                has_at_others = raw_results.get("has_at_others", False)
-                if self.debug_mode and (has_at_bot or has_at_others):
-                    logger.info(
-                        f"[@他人检测] 通过原始消息后备检测: has_at_bot={has_at_bot}, has_at_others={has_at_others}"
-                    )
-
-            # 若消息中包含对机器人的 @，无论模式如何都应该继续处理
-            if has_at_bot:
-                if self.debug_mode:
-                    logger.info("[@他人检测] 检测到@机器人，继续处理该消息")
-                return False
-
-            # 根据模式决定是否忽略
-            if ignore_mode == "strict":
-                # strict模式：存在@他人且没有同时@AI时忽略
-                if has_at_others:
-                    if self.debug_mode:
-                        logger.info(
-                            "[@他人检测-strict模式] 消息中@了其他人，本插件跳过处理"
-                        )
-                    return True
-            elif ignore_mode == "allow_with_bot":
-                # allow_with_bot模式：存在@他人但也@了AI时允许继续处理
-                if has_at_others and not has_at_bot:
-                    if self.debug_mode:
-                        logger.info(
-                            "[@他人检测-allow_with_bot模式] 消息中@了其他人但未@机器人，本插件跳过处理"
-                        )
-                    return True
-                elif has_at_others and has_at_bot:
-                    if self.debug_mode:
-                        logger.info(
-                            "[@他人检测-allow_with_bot模式] 消息中@了其他人但也@了机器人，继续处理"
-                        )
-
+        """按原有两种模式的共同约定，混合提及中包含当前机器人时放行。"""
+        if not self.enable_ignore_at_others:
             return False
-
-        except Exception as e:
-            # 出错时不影响主流程，只记录错误日志
-            logger.error(f"[@他人检测] 发生错误: {e}", exc_info=True)
-            return False
+        targets = MessageProcessor.mention_targets(event)
+        return bool(targets - {"all"}) and str(event.get_self_id() or "") not in targets
 
     def _detect_at_from_raw_message(self, event: AstrMessageEvent, bot_id: str) -> dict:
         """
         从原始消息数据中检测 At 组件（后备方案）。
 
         说明：
-        - 这是@检测链路里的稳定后备分支，仍被 `_should_ignore_at_others()` 与
+        - 这是@检测链路里的稳定后备分支，用于
           `_check_mention_others()` 共用。
         - 当前不直接废弃，避免在平台适配器丢失 At 组件时影响旧逻辑；如后续确认
           统一结构化解析在所有平台上稳定，可再评估是否进一步收敛。
@@ -13714,6 +14394,15 @@ class ChatPlus(Star):
                 is_bot = mentioned_id == bot_id
                 if is_bot:
                     has_at_ai = True
+                    # 🆕 解析 bot 自身的群角色
+                    _bot_mention_role = ""
+                    if self.enable_group_role_display and group_id:
+                        try:
+                            _bot_mention_role = await GroupRoleResolver.resolve_role(
+                                event, group_id, mentioned_id
+                            )
+                        except Exception:
+                            pass
                     mentions.append(
                         {
                             "user_id": mentioned_id,
@@ -13721,6 +14410,7 @@ class ChatPlus(Star):
                             "is_bot": True,
                             "is_all": False,
                             "resolved": True,
+                            "group_role": _bot_mention_role,  # 🆕
                         }
                     )
                     continue
@@ -13740,6 +14430,15 @@ class ChatPlus(Star):
                 resolved_ok = bool(
                     resolved_name and resolved_name not in (mentioned_id, "未知用户")
                 )
+                # 🆕 解析被@用户的群角色
+                _mention_role = ""
+                if self.enable_group_role_display and group_id:
+                    try:
+                        _mention_role = await GroupRoleResolver.resolve_role(
+                            event, group_id, mentioned_id
+                        )
+                    except Exception:
+                        pass
                 mentions.append(
                     {
                         "user_id": mentioned_id,
@@ -13747,9 +14446,17 @@ class ChatPlus(Star):
                         "is_bot": False,
                         "is_all": False,
                         "resolved": resolved_ok,
+                        "group_role": _mention_role,  # 🆕
                     }
                 )
 
+            # 若适配器只保留了对别人的提及，仍应识别原始链里明确的本机目标。
+            if mentions and not has_at_ai and bot_id and bot_id in MessageProcessor.mention_targets(event):
+                has_at_ai = True
+                mentions.append({
+                    "user_id": bot_id, "user_name": "", "is_bot": True,
+                    "is_all": False, "resolved": True,
+                })
             if not mentions:
                 raw_results = self._detect_at_from_raw_message(event, bot_id)
                 raw_mentions = raw_results.get("mentions", [])
@@ -13775,6 +14482,15 @@ class ChatPlus(Star):
                             continue
                         if raw_user_id == bot_id:
                             has_at_ai = True
+                            # 🆕 解析 bot 自身的群角色（raw message 路径）
+                            _raw_bot_mention_role = ""
+                            if self.enable_group_role_display and group_id:
+                                try:
+                                    _raw_bot_mention_role = await GroupRoleResolver.resolve_role(
+                                        event, group_id, raw_user_id
+                                    )
+                                except Exception:
+                                    pass
                             mentions.append(
                                 {
                                     "user_id": raw_user_id,
@@ -13782,6 +14498,7 @@ class ChatPlus(Star):
                                     "is_bot": True,
                                     "is_all": False,
                                     "resolved": True,
+                                    "group_role": _raw_bot_mention_role,  # 🆕
                                 }
                             )
                             continue
@@ -13796,6 +14513,15 @@ class ChatPlus(Star):
                             resolved_name
                             and resolved_name not in (raw_user_id, "未知用户")
                         )
+                        # 🆕 解析被@用户的群角色（raw message 路径）
+                        _raw_mention_role = ""
+                        if self.enable_group_role_display and group_id:
+                            try:
+                                _raw_mention_role = await GroupRoleResolver.resolve_role(
+                                    event, group_id, raw_user_id
+                                )
+                            except Exception:
+                                pass
                         mentions.append(
                             {
                                 "user_id": raw_user_id,
@@ -13803,6 +14529,7 @@ class ChatPlus(Star):
                                 "is_bot": False,
                                 "is_all": False,
                                 "resolved": resolved_ok,
+                                "group_role": _raw_mention_role,  # 🆕
                             }
                         )
                 else:
@@ -13860,7 +14587,16 @@ class ChatPlus(Star):
         group_id,
         fallback_name: str = "",
     ) -> str:
-        """尽力解析群成员昵称，失败时回退到现有名称或ID。"""
+        """尽力解析群成员昵称，失败时回退到现有名称或ID。
+
+        解析链路（5层冗余）：
+        1. fallback_name 有效 → 直接返回
+        2. event.message_obj.sender.nickname → 同步（message 事件）
+        3. call_action("get_group_member_info") → 异步（需 group_id，优先群名片）
+        4. call_action("get_stranger_info") → 异步回退（无需 group_id）
+        5. raw_message 补充提取 → notice 事件的 sender/nickname/card
+        6. 全部失败 → "未知用户"
+        """
         try:
             user_id_str = str(user_id or "").strip()
             group_id_str = str(group_id or "").strip()
@@ -13871,9 +14607,10 @@ class ChatPlus(Star):
                 and fallback_name != user_id_str
             ):
                 return fallback_name
-            if not user_id_str or not group_id_str:
+            if not user_id_str:
                 return "未知用户"
 
+            # 第 1 层：同步从 message_obj.sender 获取（message 事件）
             try:
                 sender = getattr(getattr(event, "message_obj", None), "sender", None)
                 if sender and str(getattr(sender, "user_id", "")) == user_id_str:
@@ -13883,15 +14620,28 @@ class ChatPlus(Star):
             except Exception:
                 pass
 
-            bot = getattr(event, "bot", None)
-            call_action = getattr(bot, "call_action", None) if bot else None
-            if not callable(call_action):
+            # 获取 call_action（兼容 bot / bot.api 两种路径）
+            def _get_call_action():
+                bot = getattr(event, "bot", None)
+                ca = getattr(bot, "call_action", None) if bot else None
+                if callable(ca):
+                    return ca
                 api = getattr(bot, "api", None) if bot else None
-                call_action = getattr(api, "call_action", None) if api else None
-            if callable(call_action):
+                ca = getattr(api, "call_action", None) if api else None
+                if callable(ca):
+                    return ca
+                return None
+
+            call_action = _get_call_action()
+            if not callable(call_action):
+                return "未知用户"
+
+            # 第 2 层：get_group_member_info（需要 group_id，优先获取群名片 card）
+            if group_id_str:
                 try:
                     result = await call_action(
                         "get_group_member_info",
+                        self_id=onebot_account(event),
                         group_id=int(group_id_str)
                         if group_id_str.isdigit()
                         else group_id_str,
@@ -13921,13 +14671,81 @@ class ChatPlus(Star):
                 except Exception as e:
                     if self.debug_mode:
                         logger.info(
-                            f"[戳一戳检测] get_group_member_info 获取昵称失败: {e}"
+                            f"[名称解析] get_group_member_info 获取昵称失败: {e}"
                         )
+
+            # 第 3 层：get_stranger_info（无需 group_id，兜底回退）
+            try:
+                result = await call_action(
+                    "get_stranger_info",
+                    self_id=onebot_account(event),
+                    user_id=int(user_id_str)
+                    if user_id_str.isdigit()
+                    else user_id_str,
+                )
+                if isinstance(result, dict):
+                    nick = (
+                        result.get("nickname")
+                        or result.get("nick")
+                        or ""
+                    )
+                    if nick:
+                        logger.info(
+                            f"[名称解析] 通过 get_stranger_info 解析到昵称: {nick}"
+                        )
+                        return str(nick).strip()
+                    data = result.get("data")
+                    if isinstance(data, dict):
+                        nick = (
+                            data.get("nickname")
+                            or data.get("nick")
+                            or ""
+                        )
+                        if nick:
+                            logger.info(
+                                f"[名称解析] 通过 get_stranger_info(data) 解析到昵称: {nick}"
+                            )
+                            return str(nick).strip()
+            except Exception as e:
+                if self.debug_mode:
+                    logger.info(
+                        f"[名称解析] get_stranger_info 获取昵称失败: {e}"
+                    )
+
+            # 第 4 层：从 raw_message 中尝试提取（部分扩展实现为 notice 事件附带 sender）
+            try:
+                msg_obj = getattr(event, "message_obj", None)
+                if msg_obj is not None:
+                    raw = getattr(msg_obj, "raw_message", None)
+                    if isinstance(raw, dict):
+                        # 尝试 sender 对象中的昵称/群名片
+                        _raw_sender = raw.get("sender")
+                        if isinstance(_raw_sender, dict):
+                            _nick = (
+                                _raw_sender.get("nickname")
+                                or _raw_sender.get("card")
+                                or ""
+                            )
+                            if _nick and _nick.strip() and _nick.strip() != user_id_str:
+                                logger.info(
+                                    f"[名称解析] 从 raw_message.sender 解析到昵称: {_nick.strip()}"
+                                )
+                                return _nick.strip()
+                        # 兼容字段：sender_name / user_name
+                        for _key in ("sender_name", "user_name"):
+                            _val = raw.get(_key)
+                            if _val and str(_val).strip() and str(_val).strip() != user_id_str:
+                                logger.info(
+                                    f"[名称解析] 从 raw_message.{_key} 解析到昵称: {_val}"
+                                )
+                                return str(_val).strip()
+            except Exception:
+                pass
 
             return "未知用户"
         except Exception as e:
             if self.debug_mode:
-                logger.info(f"[戳一戳检测] 解析群成员昵称失败，使用回退值: {e}")
+                logger.info(f"[名称解析] 解析群成员昵称失败，使用回退值: {e}")
             return "未知用户"
 
     async def _check_poke_message(self, event: AstrMessageEvent) -> dict:
@@ -14033,6 +14851,16 @@ class ChatPlus(Star):
                 except Exception:
                     pass
 
+            # 🆕 解析戳人者的群角色
+            sender_group_role = ""
+            if self.enable_group_role_display and group_id and sender_id:
+                try:
+                    sender_group_role = await GroupRoleResolver.resolve_role(
+                        event, str(group_id), str(sender_id)
+                    )
+                except Exception:
+                    pass
+
             # 获取被戳者昵称（如果可能）
             target_name = ""
             try:
@@ -14046,6 +14874,16 @@ class ChatPlus(Star):
             except Exception as e:
                 if self.debug_mode:
                     logger.info(f"【戳一戳检测】获取被戳者昵称失败: {e}")
+
+            # 🆕 解析被戳者的群角色
+            target_group_role = ""
+            if self.enable_group_role_display and group_id and target_id and str(target_id) != str(bot_id):
+                try:
+                    target_group_role = await GroupRoleResolver.resolve_role(
+                        event, str(group_id), str(target_id)
+                    )
+                except Exception:
+                    pass
 
             # 判断是否戳的是机器人
             is_poke_bot = str(target_id) == str(bot_id)
@@ -14075,8 +14913,10 @@ class ChatPlus(Star):
                             "is_poke_bot": True,
                             "sender_id": str(sender_id),
                             "sender_name": sender_name or "未知用户",
+                            "sender_group_role": sender_group_role,  # 🆕
                             "target_id": str(target_id),
                             "target_name": "",  # 机器人自己，不需要名称
+                            "target_group_role": "",  # 🆕 机器人的角色在身份提示中单独处理
                         },
                     }
 
@@ -14090,8 +14930,10 @@ class ChatPlus(Star):
                         "is_poke_bot": is_poke_bot,
                         "sender_id": str(sender_id),
                         "sender_name": sender_name or "未知用户",
+                        "sender_group_role": sender_group_role,  # 🆕
                         "target_id": str(target_id),
                         "target_name": target_name or "未知用户",
+                        "target_group_role": target_group_role,  # 🆕
                     },
                 }
 
@@ -14112,14 +14954,18 @@ class ChatPlus(Star):
         """
         🆕 将平台自动理解的图片描述保存到图片描述缓存中（省钱!）
 
-        当平台 LTM 成功提取图片描述后，将 (图片URL, 描述) 对保存到 image_description_cache，
+        当平台群聊上下文成功提取图片描述后，按图片内容保存描述，
         这样下次遇到相同图片时可以直接从缓存读取，避免调用AI转换，节省 API 费用。
 
         Args:
-            event: 消息事件（用于提取图片组件和URL）
+            event: 消息事件（用于提取直发图片组件）
             platform_processed_text: 平台处理后的文本（包含 [图片内容: 描述] 格式）
         """
-        if not self.image_description_cache or not self.image_description_cache.enabled:
+        if not (
+            self.enable_image_description_cache
+            and self.image_description_cache
+            and self.image_description_cache.enabled
+        ):
             return
 
         if not platform_processed_text:
@@ -14148,33 +14994,21 @@ class ChatPlus(Star):
                 r"\[图片内容:\s*([^\]]+)\]", platform_processed_text
             )
 
-            if not descriptions:
+            if len(descriptions) != len(image_components):
                 return
 
-            # 3. 按顺序匹配图片URL和描述，保存到缓存
+            # 只在数量一致时按原顺序保存，和直发、引用图转文共用内容标识。
             save_count = 0
-            for idx, img_component in enumerate(image_components):
-                if idx >= len(descriptions):
-                    break
-
+            for idx, (img_component, text) in enumerate(zip(image_components, descriptions)):
                 try:
-                    image_path = await img_component.convert_to_file_path()
-                    if not image_path:
-                        continue
-
-                    description = descriptions[idx].strip()
+                    description = text.strip()
                     if not description:
                         continue
-
-                    # 检查是否已在缓存中（避免重复保存）
-                    cached = self.image_description_cache.lookup(image_path)
-                    if cached:
-                        continue
-
-                    # 保存到缓存
-                    self.image_description_cache.save(image_path, description)
-                    save_count += 1
-
+                    image_path = await img_component.convert_to_file_path()
+                    if image_path and await self.image_description_cache.remember_platform_description(
+                        image_path, description
+                    ):
+                        save_count += 1
                 except Exception as e:
                     logger.warning(f"[图片缓存-平台描述] 保存图片 {idx} 时失败: {e}")
                     continue
@@ -14193,13 +15027,17 @@ class ChatPlus(Star):
 
         遍历消息链，对每张图片查询 image_description_cache：
         - 命中：替换为 [图片内容: 描述]
-        - 未命中：跳过该图片（不占位）
+        - 未命中/提取失败：移除该原始图片占位，不向缓存写入失败占位
         - 同时保留消息中的文字部分
 
         Returns:
             构建好的带描述文本（至少一张图片命中缓存），或 None（全部未命中/缓存未启用）
         """
-        if not self.image_description_cache or not self.image_description_cache.enabled:
+        if not (
+            self.enable_image_description_cache
+            and self.image_description_cache
+            and self.image_description_cache.enabled
+        ):
             return None
 
         try:
@@ -14210,35 +15048,46 @@ class ChatPlus(Star):
             ):
                 return None
 
-            message_chain = event.message_obj.message
+            from .utils.media_chain import media_view
 
+            # 被动缓存只读取直发图片。引用文字和分享卡片仍按统一格式保留。
+            message_chain = media_view(
+                event.message_obj.message, str(event.get_self_id()), include_images=False
+            )
             result_parts = []
             cache_hit_count = 0
 
             for component in message_chain:
                 if isinstance(component, Plain):
                     text = self._coerce_component_text(component.text)
-                    if text:
-                        result_parts.append(text)
+                    result_parts.append(text)
                 elif isinstance(component, Image):
                     try:
                         image_path = await component.convert_to_file_path()
                         if image_path:
-                            cached_desc = self.image_description_cache.lookup(
+                            cached_desc = await self.image_description_cache.get_or_describe(
                                 image_path
                             )
                             if cached_desc:
                                 result_parts.append(f"[图片内容: {cached_desc}]")
                                 cache_hit_count += 1
-                        # 未命中或无法获取路径：跳过该图片
                     except Exception:
                         continue
+                else:
+                    formatted = ImageHandler._format_special_component(
+                        component,
+                        self_id=str(event.get_self_id())
+                        if hasattr(event, "get_self_id")
+                        else None,
+                    )
+                    if formatted:
+                        result_parts.append(formatted)
 
             if cache_hit_count == 0:
                 return None
 
-            result_text = "".join(result_parts).strip()
-            if not result_text:
+            result_text = "".join(result_parts)
+            if result_text == "":
                 return None
 
             logger.info(f"💰 [省钱回退] 从缓存恢复了 {cache_hit_count} 张图片的描述")

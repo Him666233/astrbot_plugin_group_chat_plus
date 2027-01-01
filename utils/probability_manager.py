@@ -20,7 +20,7 @@ import copy
 import json
 from datetime import datetime
 from typing import Dict, Any, Optional, TYPE_CHECKING
-from astrbot.api.all import *
+from ..compat_api.astrbot_api.astrbot_api_main import logger
 from ._session_guard import guard_session
 
 if TYPE_CHECKING:

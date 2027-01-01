@@ -8,6 +8,8 @@ const Charts = {
     _session: '',
     _refreshTimer: null,
     _autoRefresh: true,
+    _loading: false,
+    _pendingRebuild: false,
     _prevData: {},  // 上一次各图表数据，用于变化检测
     _initialized: false, // 当前 grid 是否已渲染过结构
 
@@ -44,6 +46,8 @@ const Charts = {
         if (this._refreshTimer) clearInterval(this._refreshTimer);
         if (this._autoRefresh) {
             this._refreshTimer = setInterval(() => {
+                if (document.visibilityState !== 'visible') return;
+                if (this._loading) return;
                 this._loadCharts(false);
             }, 3000);
         }
@@ -60,7 +64,7 @@ const Charts = {
             res.sessions.forEach(s => {
                 const opt = document.createElement('option');
                 opt.value = s;
-                opt.textContent = s;
+                opt.textContent = res.labels?.[s] || s;
                 select.appendChild(opt);
             });
         }
@@ -127,57 +131,70 @@ const Charts = {
     async _loadCharts(rebuild = false) {
         const grid = document.getElementById('charts-grid');
         if (!grid) return;
+        if (this._loading) {
+            if (rebuild) this._pendingRebuild = true;
+            return;
+        }
+        this._loading = true;
 
-        // 首次或会话切换：重建整个 DOM 结构
-        if (rebuild || !this._initialized) {
-            grid.innerHTML = '<div class="chart-empty" style="grid-column:1/-1;padding:40px;">加载中...</div>';
+        try {
+            // 首次或会话切换：重建整个 DOM 结构
+            if (rebuild || !this._initialized) {
+                grid.innerHTML = '<div class="chart-empty" style="grid-column:1/-1;padding:40px;">加载中...</div>';
 
-            if (!this._session) {
+                if (!this._session) {
+                    grid.innerHTML = '';
+                    await this._buildOverview(grid);
+                    grid.innerHTML += '<div class="chart-empty" style="grid-column:1/-1;padding:40px;">请选择一个会话查看详细数据</div>';
+                    this._initialized = true;
+                    return;
+                }
+
+                const [overviewRes, attentionRes, probRes, moodRes, proactiveRes, detailRes] = await Promise.allSettled([
+                    Api.dataOverview(),
+                    Api.dataAttention(this._session),
+                    Api.dataProbability(this._session),
+                    Api.dataMood(this._session),
+                    Api.dataProactive(),
+                    Api.sessionDetail(this._session),
+                ]);
+
                 grid.innerHTML = '';
-                await this._buildOverview(grid);
-                grid.innerHTML += '<div class="chart-empty" style="grid-column:1/-1;padding:40px;">请选择一个会话查看详细数据</div>';
+                await this._buildOverview(grid, overviewRes.value, detailRes.value, attentionRes.value);
+                await this._buildAttention(grid, attentionRes.value);
+                await this._buildProbability(grid, probRes.value);
+                await this._buildMood(grid, moodRes.value);
+                await this._buildProactive(grid, proactiveRes.value);
                 this._initialized = true;
                 return;
             }
 
-            const [overviewRes, attentionRes, probRes, moodRes, proactiveRes, detailRes] = await Promise.allSettled([
-                Api.dataOverview(),
-                Api.dataAttention(this._session),
-                Api.dataProbability(this._session),
-                Api.dataMood(this._session),
-                Api.dataProactive(),
-                Api.sessionDetail(this._session),
-            ]);
-
-            grid.innerHTML = '';
-            await this._buildOverview(grid, overviewRes.value, detailRes.value, attentionRes.value);
-            await this._buildAttention(grid, attentionRes.value);
-            await this._buildProbability(grid, probRes.value);
-            await this._buildMood(grid, moodRes.value);
-            await this._buildProactive(grid, proactiveRes.value);
-            this._initialized = true;
-            return;
-        }
-
-        // 自动刷新：原地更新，不重建 DOM，不产生闪烁
-        // 无会话时仅刷新全局概览，避免无效 API 调用
-        if (this._session) {
-            const [overviewRes, attentionRes, probRes, moodRes, proactiveRes, detailRes] = await Promise.allSettled([
-                Api.dataOverview({ autoRefresh: true }),
-                Api.dataAttention(this._session, { autoRefresh: true }),
-                Api.dataProbability(this._session, { autoRefresh: true }),
-                Api.dataMood(this._session, { autoRefresh: true }),
-                Api.dataProactive({ autoRefresh: true }),
-                Api.sessionDetail(this._session, { autoRefresh: true }),
-            ]);
-            this._updateOverview(overviewRes.value, detailRes.value, attentionRes.value);
-            this._updateAttention(attentionRes.value);
-            this._updateProbability(probRes.value);
-            this._updateMood(moodRes.value);
-            this._updateProactive(proactiveRes.value);
-        } else {
-            const overviewRes = await Api.dataOverview({ autoRefresh: true });
-            this._updateOverview(overviewRes, null, null);
+            // 自动刷新：原地更新，不重建 DOM，不产生闪烁
+            // 无会话时仅刷新全局概览，避免无效 API 调用
+            if (this._session) {
+                const [overviewRes, attentionRes, probRes, moodRes, proactiveRes, detailRes] = await Promise.allSettled([
+                    Api.dataOverview({ autoRefresh: true }),
+                    Api.dataAttention(this._session, { autoRefresh: true }),
+                    Api.dataProbability(this._session, { autoRefresh: true }),
+                    Api.dataMood(this._session, { autoRefresh: true }),
+                    Api.dataProactive({ autoRefresh: true }),
+                    Api.sessionDetail(this._session, { autoRefresh: true }),
+                ]);
+                this._updateOverview(overviewRes.value, detailRes.value, attentionRes.value);
+                this._updateAttention(attentionRes.value);
+                this._updateProbability(probRes.value);
+                this._updateMood(moodRes.value);
+                this._updateProactive(proactiveRes.value);
+            } else {
+                const overviewRes = await Api.dataOverview({ autoRefresh: true });
+                this._updateOverview(overviewRes, null, null);
+            }
+        } finally {
+            this._loading = false;
+            if (this._pendingRebuild) {
+                this._pendingRebuild = false;
+                setTimeout(() => this._loadCharts(true), 0);
+            }
         }
     },
 
@@ -320,8 +337,9 @@ const Charts = {
             const stats = document.createElement('div');
             stats.className = 'stats-row';
             stats.id = 'stats-mood';
+            const safeMoodName = Utils.escapeHtml(mood.current_mood || '平静');
             stats.innerHTML = `
-                <div class="stat-item"><div class="stat-value" id="mood-name">${mood.current_mood || '平静'}</div><div class="stat-label">当前情绪</div></div>
+                <div class="stat-item"><div class="stat-value" id="mood-name">${safeMoodName}</div><div class="stat-label">当前情绪</div></div>
                 <div class="stat-item"><div class="stat-value" id="mood-intensity">${(mood.intensity || 0).toFixed(2)}</div><div class="stat-label">强度</div></div>`;
             card.appendChild(stats);
 
@@ -520,15 +538,14 @@ const Charts = {
     /** 按当前选中会话过滤主动对话数据（key 格式匹配，兼容复合/非复合 key） */
     _filterProactiveBySession(proactive) {
         if (!this._session) return proactive;
-        const sessionParts = this._session.split('_');
-        const targetCid = sessionParts.length >= 3 ? sessionParts.slice(2).join('_') : this._session;
-
-        for (const [key, state] of Object.entries(proactive)) {
-            if (key === this._session) return { [key]: state };
-            const keyParts = key.split('_');
-            const keyCid = keyParts.length >= 3 ? keyParts.slice(2).join('_') : key;
-            if (keyCid === targetCid) return { [key]: state };
+        if (Object.prototype.hasOwnProperty.call(proactive, this._session)) {
+            return { [this._session]: proactive[this._session] };
         }
+        const localId = key => key.replace(/^.+?_(?:group|private)_/, '');
+        const matches = Object.entries(proactive).filter(([key]) =>
+            localId(key) === localId(this._session) && (key === localId(key) || this._session === localId(this._session))
+        );
+        if (matches.length === 1) return Object.fromEntries(matches);
         return {};
     },
 

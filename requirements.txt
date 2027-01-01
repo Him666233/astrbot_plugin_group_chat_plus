@@ -1,17 +1,10 @@
-# 群聊增强插件依赖
-# v1.0.2 新增依赖
+# 由 AstrBot 的插件管理器安装。普通部署需在运行 AstrBot 的 Python 环境中安装。
+# 桌面版使用内置 Python。迁移后请从插件管理页重新安装依赖，或在
+# AstrBot「控制台 → 安装 pip 库」中补齐缺少的包，随后重载 Chat Plus。
+# aiohttp 由 AstrBot 核心提供。4.30.5 平台要求 aiohttp>=3.11.18。
 
-# Web 面板密码安全（Argon2id 内存硬化哈希，防 GPU 暴力破解）
+# Web 面板必需。旧版 PBKDF2 密码在成功登录后升级至 Argon2id。
 argon2-cffi>=23.1.0
 
-# Web 管理面板依赖（HTTP 服务器）
-# 注意：aiohttp 是 AstrBot 平台本身的核心依赖，通过 pip/源码部署时会由 AstrBot 自动安装，
-# 因此本文件中不重复声明。
-# 但若使用 AstrBot 新版打包启动器（exe/独立包）部署，平台依赖可能未完整暴露，
-# 若启动时出现 "ModuleNotFoundError: No module named 'aiohttp'" 报错，
-# 请手动执行：pip install aiohttp>=3.8.0
-# aiohttp>=3.8.0
-
-# 测试依赖
-pytest>=7.0.0
-hypothesis>=6.0.0
+# 开启面板二次验证时必需。AstrBot 4.30.5 本身也声明了此依赖。
+pyotp>=2.9.0

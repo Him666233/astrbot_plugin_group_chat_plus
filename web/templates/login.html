@@ -29,8 +29,9 @@
             <div class="login-form">
                 <input type="password" id="login-password" placeholder="请输入密码"
                        autocomplete="current-password" maxlength="128">
+                __OTP_INPUT__
                 <button id="btn-login" class="btn btn-primary">登录</button>
-                <p class="login-hint">首次启动的初始密码请查看 AstrBot 日志</p>
+                <p class="login-hint">初始密码请在插件数据目录的 web_data/initial_password.txt 中查看</p>
                 __LEGACY_AUTH_NOTICE__
             </div>
             <div id="login-error" class="error-msg"></div>
@@ -60,7 +61,7 @@
                 <input type="password" id="confirm-password" placeholder="确认新密码"
                        autocomplete="new-password" maxlength="128">
                 <p class="login-hint login-hint--password-req">
-                    密码要求：6 ~ 128 位，支持任意可打印字符（字母、数字、符号均可）。<br>
+                    密码要求：8 ~ 128 位，支持任意可打印字符（字母、数字、符号均可）。<br>
                     建议使用包含大小写字母、数字和符号的强密码，避免使用生日、连续数字等易猜内容。
                 </p>
                 <button id="btn-change-pw" class="btn btn-primary">修改密码</button>
@@ -100,9 +101,9 @@
             if (page) page.classList.remove('hidden');
         }
 
-        // 跳转到面板页
+        // 跳转到面板页（带 ?from=login 标记为系统跳转，区别于用户手动访问）
         function navigateToPanel() {
-            window.location.href = '/panel';
+            window.location.href = '/panel?from=login';
         }
 
         function handleAuthFailure(res) {
@@ -134,6 +135,10 @@
             try {
                 var res = await Api.verify();
                 if (res && res.ok) {
+                    if (!res.password_changed) {
+                        showPage('password-change');
+                        return;
+                    }
                     sessionStorage.setItem('gcp_redirect_ts', String(now));
                     navigateToPanel();
                 }
@@ -144,20 +149,28 @@
 
         async function doLogin() {
             var input = document.getElementById('login-password');
-            var pw = input ? input.value.trim() : '';
+            var pw = input ? input.value : '';
             if (!pw) { showError('login-error', '请输入密码'); return; }
             var btn = document.getElementById('btn-login');
             if (btn && btn.disabled) return;
             if (btn) { btn.disabled = true; btn.textContent = '登录中...'; }
             try {
-                var res = await Api.login(pw);
+                var otpInput = document.getElementById('login-otp');
+                var otp = otpInput ? otpInput.value.trim() : '';
+                if (otpInput && !/^[0-9]{6}$/.test(otp)) {
+                    showError('login-error', '请输入验证器中的 6 位动态码');
+                    otpInput.focus();
+                    return;
+                }
+                var res = await Api.login(pw, otp);
+                if (otpInput) otpInput.value = '';
 
                 if (res.locked) {
-                    showError('login-error', '密码错误次数过多，请等待 ' + res.wait_seconds + ' 秒后再试');
+                    showError('login-error', '登录失败次数过多，请等待 ' + res.wait_seconds + ' 秒后再试');
                     return;
                 }
                 if (!res.ok) {
-                    showError('login-error', res.msg || '密码错误');
+                    showError('login-error', res.msg || '登录验证失败');
                     return;
                 }
 
@@ -181,13 +194,14 @@
         }
 
         async function doChangePassword() {
-            var oldPw = (document.getElementById('old-password') || {}).value.trim() || '';
-            var newPw = (document.getElementById('new-password') || {}).value.trim() || '';
-            var confirmPw = (document.getElementById('confirm-password') || {}).value.trim() || '';
+            var oldPw = (document.getElementById('old-password') || {}).value || '';
+            var newPw = (document.getElementById('new-password') || {}).value || '';
+            var confirmPw = (document.getElementById('confirm-password') || {}).value || '';
 
             if (!oldPw || !newPw) { showError('pw-change-error', '请填写所有字段'); return; }
-            if (newPw.length < 6) { showError('pw-change-error', '新密码至少 6 位'); return; }
+            if (newPw.length < 8) { showError('pw-change-error', '新密码至少 8 位'); return; }
             if (newPw.length > 128) { showError('pw-change-error', '新密码不能超过 128 位'); return; }
+            if (oldPw === newPw) { showError('pw-change-error', '请使用与原密码不同的新密码'); return; }
             if (newPw !== confirmPw) { showError('pw-change-error', '两次密码不一致'); return; }
 
             var btn = document.getElementById('btn-change-pw');
@@ -221,6 +235,11 @@
 
             var pwInput = document.getElementById('login-password');
             if (pwInput) pwInput.addEventListener('keydown', function(e) {
+                if (e.key === 'Enter') doLogin();
+            });
+
+            var otpInput = document.getElementById('login-otp');
+            if (otpInput) otpInput.addEventListener('keydown', function(e) {
                 if (e.key === 'Enter') doLogin();
             });
 

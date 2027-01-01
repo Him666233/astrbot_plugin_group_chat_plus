@@ -116,7 +116,8 @@ const ConfigEditor = {
         }
 
         // 只读安全项提示横幅（仅当节点有 readonlyKeys 时显示）
-        const readonlyKeys = node.readonlyKeys || [];
+        const readonlyKeys = (node.keys || []).filter(key =>
+            (node.readonlyKeys || []).includes(key) || TechTree._readonly.has(key));
         if (readonlyKeys.length > 0) {
             const banner = document.createElement('div');
             banner.className = 'security-readonly-banner';
@@ -334,7 +335,9 @@ const ConfigEditor = {
         schema.options.forEach(opt => {
             const o = document.createElement('option');
             o.value = opt;
-            o.textContent = opt;
+            o.textContent = key === 'enabled_groups_mode'
+                ? ({whitelist: '白名单（仅允许名单内群聊）', blacklist: '黑名单（排除名单内群聊）'}[opt] || opt)
+                : opt;
             if (opt === val) o.selected = true;
             select.appendChild(o);
         });

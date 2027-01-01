@@ -39,7 +39,11 @@ const Api = {
     },
 
     async request(method, path, body, options = {}) {
-        const headers = { 'Content-Type': 'application/json' };
+        const headers = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest'
+        };
         if (options.autoRefresh) {
             headers['X-GCP-Auto-Refresh'] = '1';
             delete options.autoRefresh;
@@ -66,10 +70,19 @@ const Api = {
 
             if (resp.status === 403) {
                 let data;
-                try { data = await resp.json(); } catch (e) { data = { ok: false, msg: '访问被拒绝' }; }
+                try {
+                    data = await resp.json();
+                } catch (e) {
+                    data = {
+                        ok: false,
+                        msg: '访问被拒绝',
+                        blocked: true,
+                        redirect_url: '/error?code=blocked'
+                    };
+                }
                 if (data.blocked) {
                     this.emitAuthEvent('blocked', data);
-                    window.location.href = '/error?code=blocked';
+                    window.location.href = data.redirect_url || '/error?code=blocked';
                 }
                 return data;
             }
@@ -95,8 +108,8 @@ const Api = {
     post(path, body, options) { return this.request('POST', path, body, options); },
     put(path, body, options)  { return this.request('PUT', path, body, options); },
 
-    login(password)          { return this.post('/api/auth/login', { password }); },
-    authStatus()             { return this.get('/api/auth/status'); },
+    login(password, otp = '') { return this.post('/api/auth/login', { password, otp }); },
+    authStatus(options)      { return this.get('/api/auth/status', options); },
     changePassword(old_password, new_password) {
         return this.post('/api/auth/change-password', { old_password, new_password });
     },
@@ -110,11 +123,11 @@ const Api = {
     },
     logout()                 { return this.post('/api/auth/logout', {}); },
 
-    getConfig()              { return this.get('/api/config'); },
+    getConfig(options)       { return this.get('/api/config', options); },
     putConfig(config)        { return this.put('/api/config', { config }); },
     reloadPlugin(config)     { return this.post('/api/config/reload', config ? { config } : {}); },
 
-    dataSessions()           { return this.get('/api/data/sessions'); },
+    dataSessions(options = {}) { return this.get('/api/data/sessions', options); },
     dataAttention(session, options = {})   { return this.get(`/api/data/attention/${encodeURIComponent(session)}`, options); },
     dataMood(session, options = {})        { return this.get(`/api/data/mood/${encodeURIComponent(session)}`, options); },
     dataProbability(session, options = {}) { return this.get(`/api/data/probability/${encodeURIComponent(session)}`, options); },
@@ -122,7 +135,7 @@ const Api = {
     dataOverview(options = {})             { return this.get('/api/data/overview', options); },
     dataStatus()             { return this.get('/api/data/status'); },
 
-    sessionList()            { return this.get('/api/session/list'); },
+    sessionList(options = {}) { return this.get('/api/session/list', options); },
     sessionReset(session)    { return this.post(`/api/session/reset/${encodeURIComponent(session)}`); },
     clearImageCache()        { return this.post('/api/session/clear-image-cache'); },
     sessionCleanGhosts()     { return this.post('/api/session/clean-ghosts'); },
@@ -135,7 +148,7 @@ const Api = {
     cmdReset(restart_mode)               { return this.post('/api/commands/reset', { restart_mode }); },
     cmdResetHere(session_id, restart_mode) { return this.post('/api/commands/reset-here', { session_id, restart_mode }); },
     cmdClearImageCache(restart_mode)     { return this.post('/api/commands/clear-image-cache', { restart_mode }); },
-    restartStatus()               { return this.get('/api/commands/restart-status'); },
+    restartStatus(options = {})   { return this.get('/api/commands/restart-status', options); },
 
     getAccessLog(page, size) { return this.get(`/api/security/access-log?page=${page}&size=${size}`); },
     getBans()                { return this.get('/api/security/bans'); },

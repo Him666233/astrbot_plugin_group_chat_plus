@@ -7,13 +7,13 @@ v1.0.4 更新：
 - 在开启include_sender_info时，在消息末尾添加系统提示帮助AI识别发送者
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 import re
 from datetime import datetime
-from astrbot.api.all import *
-from astrbot.api.message_components import At
+from ..compat_api.astrbot_api.astrbot_api_main import AstrMessageEvent, logger
+from astrbot.api.message_components import At, AtAll
 
 # 详细日志开关（与 main.py 同款方式：单独用 if 控制）
 DEBUG_MODE: bool = False
@@ -43,20 +43,30 @@ class MessageProcessor:
             sender_name = str(poke_info.get("sender_name", "") or "").strip()
             if not sender_name or sender_name == sender_id:
                 sender_name = "未知用户"
+            sender_role = str(poke_info.get("sender_group_role", "") or "").strip()
             target_id = str(poke_info.get("target_id", "") or "")
             target_name = str(poke_info.get("target_name", "") or "").strip()
             if not target_name or target_name == target_id:
                 target_name = "未知用户"
+            target_role = str(poke_info.get("target_group_role", "") or "").strip()
             is_poke_bot = bool(poke_info.get("is_poke_bot", False))
 
             if sender_id:
                 sender_text = f"{sender_name}(ID:{sender_id})"
+                if sender_role:
+                    sender_text += f"[{sender_role}]"
             else:
                 sender_text = sender_name or "未知用户"
+                if sender_role and sender_text != "未知用户":
+                    sender_text += f"[{sender_role}]"
             if target_id:
                 target_text = f"{target_name}(ID:{target_id})"
+                if target_role:
+                    target_text += f"[{target_role}]"
             else:
                 target_text = target_name or "未知用户"
+                if target_role and target_text != "未知用户":
+                    target_text += f"[{target_role}]"
 
             if perspective == "assistant":
                 if not target_text:
@@ -135,11 +145,12 @@ class MessageProcessor:
             user_id = str(mention.get("user_id", "") or "").strip()
             if not user_id:
                 continue
+            group_role = str(mention.get("group_role", "") or "").strip()
             if user_id.lower() == "all":
-                mention_queue.append({"user_id": "all", "resolved_name": "全体成员"})
+                mention_queue.append({"user_id": "all", "resolved_name": "全体成员", "group_role": ""})
                 continue
             if mention.get("is_bot"):
-                mention_queue.append({"user_id": user_id, "resolved_name": "你"})
+                mention_queue.append({"user_id": user_id, "resolved_name": "你", "group_role": group_role})
                 continue
             if mention.get("resolved"):
                 user_name = str(mention.get("user_name", "") or "").strip()
@@ -149,29 +160,33 @@ class MessageProcessor:
                         "resolved_name": user_name
                         if (user_name and user_name != user_id)
                         else "未知用户",
+                        "group_role": group_role,
                     }
                 )
             else:
-                mention_queue.append({"user_id": user_id, "resolved_name": "未知用户"})
+                mention_queue.append({"user_id": user_id, "resolved_name": "未知用户", "group_role": group_role})
 
         if not mention_queue:
             return message_text
 
-        # 将队列转为查表字典（同 ID 保留首次出现的 resolved_name），消除顺序依赖
+        # 将队列转为查表字典（同 ID 保留首次出现的 (resolved_name, group_role)），消除顺序依赖
         lookup = {}
         for entry in mention_queue:
             uid = entry["user_id"]
             if uid not in lookup:
-                lookup[uid] = entry["resolved_name"]
+                lookup[uid] = (entry["resolved_name"], entry.get("group_role", ""))
 
         def _replace(match: re.Match) -> str:
             token_id = str(match.group(1) or "").strip()
             token_resolved = match.group(2)
             if token_resolved is not None:
                 return match.group(0)
-            resolved_name = lookup.get(token_id)
-            if resolved_name:
-                return f"[At:{token_id}|{resolved_name}]"
+            resolved = lookup.get(token_id)
+            if resolved:
+                name, role = resolved
+                if role:
+                    return f"[At:{token_id}|{name}|{role}]"
+                return f"[At:{token_id}|{name}]"
             return match.group(0)
 
         return re.sub(r"\[At:([^\]|]+)(?:\|([^\]]*))?\]", _replace, message_text)
@@ -186,12 +201,20 @@ class MessageProcessor:
         mention_info: dict | None = None,
         is_at_all_message: bool = False,
         persistent_poke_event_text: str = "",
+        poke_trace_text: str = "",
     ) -> str:
         message_text = MessageProcessor.inline_resolve_mentions(
             message_text, mention_info
         )
 
         mention_info = MessageProcessor._normalize_mention_info(mention_info)
+        mention_notice = MessageProcessor.build_mention_direction_notice(mention_info)
+        if mention_notice and mention_notice not in message_text:
+            if message_text.strip():
+                message_text += f"\n{mention_notice}"
+            else:
+                message_text = mention_notice
+
         has_at_all = bool(is_at_all_message or mention_info.get("has_at_all", False))
         if has_at_all:
             message_text += (
@@ -209,6 +232,13 @@ class MessageProcessor:
             else:
                 message_text = persistent_poke_event_text
 
+        poke_trace_text = (poke_trace_text or "").strip()
+        if poke_trace_text and poke_trace_text not in message_text:
+            if message_text.strip():
+                message_text = f"{message_text}\n{poke_trace_text}"
+            else:
+                message_text = poke_trace_text
+
         return message_text
 
     @staticmethod
@@ -220,6 +250,16 @@ class MessageProcessor:
         if mention_info.get("has_at_ai"):
             return "【@指向说明】这条消息除了@你，也@了其他用户，不一定只是在对你一个人说。"
         return "【@指向说明】这条消息通过@符号指定了其他用户，并非只发给你本人。"
+
+    @staticmethod
+    def _build_environment_tag(group_name: str, group_id: str) -> str:
+        """构建 [环境: name(ID:id)] 标签，含冗余回退。
+        无 group_id → 返回空（如私聊场景）
+        group_name 为空 → [未知群名] 占位"""
+        if not group_id or not str(group_id).strip():
+            return ""
+        resolved_name = (group_name or "").strip() or "[未知群名]"
+        return f"[环境: {resolved_name}(ID:{str(group_id).strip()})]"
 
     @staticmethod
     # 兼容旧调用：recent_pending_summary / empty_at_context_prompt 已弃用，
@@ -245,6 +285,8 @@ class MessageProcessor:
         *,
         persistent_poke_event_text: str = "",
         poke_trace_text: str = "",
+        include_environment_info: bool = False,
+        group_role: str = "",
     ) -> str:
         """
         为消息添加元数据（时间戳和发送者）
@@ -302,6 +344,29 @@ class MessageProcessor:
                 else:
                     system_parts.append("未知用户")
 
+                # 环境标注（与发送者信息合并，不另起一行）
+                if include_environment_info:
+                    gid = event.get_group_id()
+                    if gid:
+                        gname = ""
+                        try:
+                            msg_obj = getattr(event, "message_obj", None)
+                            if msg_obj:
+                                grp = getattr(msg_obj, "group", None)
+                                if grp:
+                                    gn = getattr(grp, "group_name", None)
+                                    if gn and str(gn).strip():
+                                        gname = str(gn).strip()
+                        except Exception:
+                            pass
+                        env_tag = MessageProcessor._build_environment_tag(gname, str(gid))
+                        if env_tag:
+                            system_parts.append(env_tag)
+
+                # 群身份标签（紧跟在发送者信息和环境标注之后）
+                if group_role and group_role.strip():
+                    system_parts.append(f"[{group_role.strip()}]")
+
             # 3. @指向说明
             mention_notice = MessageProcessor.build_mention_direction_notice(
                 mention_info
@@ -317,7 +382,13 @@ class MessageProcessor:
             #   B. main.py 从 poke_info 构建 _poke_notice_text → format_context_for_ai 追加
 
             # 5. @全体成员说明
-            if is_at_all_message:
+            has_at_all = bool(
+                is_at_all_message
+                or MessageProcessor._normalize_mention_info(mention_info).get(
+                    "has_at_all", False
+                )
+            )
+            if has_at_all:
                 system_parts.append(
                     "【@全体成员说明】这是一条@全体成员消息。它也包含你，但不一定是专门只对你说的。"
                 )
@@ -424,6 +495,10 @@ class MessageProcessor:
         *,
         persistent_poke_event_text: str = "",
         poke_trace_text: str = "",
+        include_environment_info: bool = False,
+        group_id: str = "",
+        group_name: str = "",
+        group_role: str = "",
     ) -> str:
         """
         使用缓存中的发送者信息为消息添加元数据
@@ -502,6 +577,16 @@ class MessageProcessor:
                 else:
                     system_parts.append("未知用户")
 
+                # 环境标注（与发送者信息合并，不另起一行）
+                if include_environment_info and group_id:
+                    env_tag = MessageProcessor._build_environment_tag(group_name or "", str(group_id))
+                    if env_tag:
+                        system_parts.append(env_tag)
+
+                # 群身份标签（紧跟在发送者信息和环境标注之后）
+                if group_role and group_role.strip():
+                    system_parts.append(f"[{group_role.strip()}]")
+
             # 3. @指向说明
             mention_notice = MessageProcessor.build_mention_direction_notice(
                 mention_info
@@ -517,7 +602,13 @@ class MessageProcessor:
             #   B. main.py 从 poke_info 构建 _poke_notice_text → format_context_for_ai 追加
 
             # 5. @全体成员说明
-            if is_at_all_message:
+            has_at_all = bool(
+                is_at_all_message
+                or MessageProcessor._normalize_mention_info(mention_info).get(
+                    "has_at_all", False
+                )
+            )
+            if has_at_all:
                 system_parts.append(
                     "【@全体成员说明】这是一条@全体成员消息。它也包含你，但不一定是专门只对你说的。"
                 )
@@ -734,7 +825,7 @@ class MessageProcessor:
             bot_id = event.get_self_id()
 
             # 如果发送者ID等于机器人ID,说明是自己发的
-            is_bot = sender_id == bot_id
+            is_bot = bool(bot_id) and str(sender_id) == str(bot_id)
 
             if is_bot:
                 logger.info(
@@ -749,85 +840,39 @@ class MessageProcessor:
             return True
 
     @staticmethod
+    def mention_targets(event: AstrMessageEvent) -> set[str]:
+        """仅检查当前消息顶层提及。OneBot 原始数组可补足适配器遗漏的 At。"""
+        message = getattr(event, "message_obj", None)
+        targets = set()
+        for part in getattr(message, "message", None) or ():
+            if isinstance(part, AtAll):
+                targets.add("all")
+            elif isinstance(part, At):
+                target = str(getattr(part, "qq", "") or "").strip()
+                if target:
+                    targets.add(target)
+        raw = getattr(message, "raw_message", None)
+        segments = raw.get("message") if isinstance(raw, dict) else getattr(raw, "message", None)
+        if isinstance(segments, (list, tuple)):
+            for item in segments:
+                if isinstance(item, dict) and item.get("type") == "at":
+                    data = item.get("data")
+                    if isinstance(data, dict) and data.get("qq") not in (None, ""):
+                        targets.add(str(data["qq"]).strip())
+        return targets
+
+    @staticmethod
     def is_at_message(event: AstrMessageEvent) -> bool:
-        """
-        判断消息是否@了bot
-
-        @消息需跳过读空气直接回复
-
-        支持两种@方式：
-        1. At组件（标准方式）
-        2. 文本形式的@ （兼容旧版本QQ，如：@小明）
-
-        Args:
-            event: 消息事件
-
-        Returns:
-            True=@了bot，False=没有@
-        """
+        """优先使用明确的目标账号，旧文本格式只匹配完整 ID。"""
         try:
-            # 方法1: 检查消息链中是否有At组件指向机器人（优先使用）
-            if hasattr(event, "message_obj") and hasattr(event.message_obj, "message"):
-                bot_id = event.get_self_id()
-                message_chain = event.message_obj.message
-
-                for component in message_chain:
-                    if isinstance(component, At):
-                        # 检查At的目标是否是机器人
-                        if hasattr(component, "qq") and str(component.qq) == str(
-                            bot_id
-                        ):
-                            if DEBUG_MODE:
-                                logger.info("检测到@机器人的消息（At组件）")
-                            return True
-
-            # 方法2: 检查消息文本中是否包含@机器人（兼容旧版本QQ）
-            # 获取机器人的名称和ID
-            try:
-                bot_id = event.get_self_id()
-                # 尝试获取机器人昵称（如果有的话）
-                bot_name = None
-                if hasattr(event, "unified_msg_origin"):
-                    # 从 unified_msg_origin 中提取机器人名称
-                    # 格式通常是：BotName:MessageType:ChatID
-                    origin_parts = str(event.unified_msg_origin).split(":")
-                    if len(origin_parts) > 0:
-                        bot_name = origin_parts[0]
-
-                # 获取消息文本
-                message_text = event.get_message_str()
-
-                # 强制日志：显示文本@检测的详细信息（用于排查）
-                if DEBUG_MODE:
-                    logger.info(
-                        f"[文本@检测] bot_id={bot_id}, bot_name={bot_name}, message={message_text[:50] if message_text else 'None'}"
-                    )
-
-                # 检查是否包含 @机器人ID 或 @机器人名称
-                if message_text:
-                    # 检查 @机器人ID
-                    if f"@{bot_id}" in message_text:
-                        if DEBUG_MODE:
-                            logger.info(f"检测到@机器人的消息（文本@ID: @{bot_id}）")
-                        return True
-
-                    # 检查 @机器人名称（支持部分匹配，如 @Monika(AI) 也能匹配 @Monika）
-                    if bot_name:
-                        # 使用 startswith 检查 @bot_name 后面可以跟任何字符
-                        # 检查是否有 @bot_name 后面跟着非字母数字（如空格、括号等）或字符串结束
-                        pattern = rf"@{re.escape(bot_name)}(?:[^a-zA-Z0-9_]|$)"
-                        if re.search(pattern, message_text):
-                            if DEBUG_MODE:
-                                logger.info(
-                                    f"检测到@机器人的消息（文本@名称: @{bot_name}）"
-                                )
-                            return True
-            except Exception as e:
-                if DEBUG_MODE:
-                    logger.info(f"文本@检测时出错: {e}")
-
-            return False
-
-        except Exception as e:
-            logger.error(f"判断@消息时发生错误: {e}")
+            bot_id = str(event.get_self_id() or "").strip()
+            if not bot_id:
+                return False
+            targets = MessageProcessor.mention_targets(event)
+            if targets:
+                return bot_id in targets
+            text = event.get_message_str() or ""
+            return re.search(rf"(?<![A-Za-z0-9_])@{re.escape(bot_id)}(?![A-Za-z0-9_-])", text) is not None
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.warning(f"判断提及目标失败（{type(exc).__name__}）")
             return False

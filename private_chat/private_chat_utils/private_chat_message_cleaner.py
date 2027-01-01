@@ -22,15 +22,25 @@ v1.2.0 更新：
 - 新增清理：历史判断记录、兴趣话题检测提示等
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 import re
-from astrbot.api.all import *
-from astrbot.api.message_components import Plain, At, Image, Reply
+from ...compat_api.astrbot_api.astrbot_api_main import AstrMessageEvent, logger
+from astrbot.api.message_components import Plain, At, AtAll, Image, Reply
 from astrbot.core.message.components import Forward
+from ...utils.media_chain import format_reply, media_view
 
-from ...utils.reply_chain_utils import format_reply_component
+# 尝试导入非文本媒体组件（不同 AstrBot 版本路径可能不同）
+try:
+    from astrbot.core.message.components import Video, Record, File
+except ImportError:
+    try:
+        from astrbot.api.message_components import Video, Record, File
+    except ImportError:
+        Video = None
+        Record = None
+        File = None
 
 # 详细日志开关（与 main.py 同款方式：单独用 if 控制）
 DEBUG_MODE: bool = False
@@ -158,9 +168,15 @@ class MessageCleaner:
         r"这些追加消息帮助你理解完整对话背景。追加消息的发送者可能与当前对话对象不同，注意根据名字和ID区分。",
         r"\[系统信息-Smart并发追加消息\][\s\S]*?(?=\n\n|$)",
         r"\[系统提示-Smart并发\][\s\S]*?(?=\n\n|$)",  # Smart批次回复提示增强
-        r"\[第三方插件补充信息\][\s\S]*?\[第三方插件补充信息结束\]",  # 第三方插件补充信息整块
-        r"\[第三方插件片段 \d+\][\s\S]*?\[第三方插件片段 \d+ 结束\]",  # 第三方插件片段兜底
-        r"\[第三方插件注入上下文\]",  # 第三方插件上下文分隔消息
+        r"\[第三方插件补充信息\][\s\S]*?\[第三方插件补充信息结束\]",  # 第三方插件补充信息整块（新旧格式外层）
+        r"\[第三方插件补充 - [^\]]+\]",  # 逐插件具名 prompt 开头（孤儿兜底）
+        r"\[第三方插件补充 - [^\]]+ 结束\]",  # 逐插件具名 prompt 结束（孤儿兜底）
+        r"\[第三方插件片段 \d+\][\s\S]*?\[第三方插件片段 \d+ 结束\]",  # 旧差分编号片段兜底
+        # 第三方插件上下文消息清理（contexts 中的 system 消息）
+        r"\[第三方插件注入上下文 - [^\]]+\]\n以下对话记录来自插件 '[^']+' 的提示词系统，请作为额外的对话上下文理解，与主对话历史融合参考。",
+        r"\[第三方插件注入上下文 - [^\]]+ 结束\]",
+        r"\[第三方插件注入上下文\]\n以下对话记录来自其他插件的提示词系统，请作为额外的对话上下文理解，与主对话历史融合参考。",
+        r"\[第三方插件注入上下文 结束\]",
         # 🆕 v1.2.1: 新版历史标记和分隔线
         r"【禁止重复-你的历史回复】",  # 新版 bot 历史回复前缀标记
         r"=== 以上全部是历史消息，你已经处理过了，不要重复回答 ===",  # 新版历史分隔提示
@@ -175,6 +191,16 @@ class MessageCleaner:
         r"当前这个人单独@了你，但没有附带其他内容。[\s\S]*?不要死盯上一段对话。",  # 兼容旧版空@异人/中性强化
         r"空@AI强化始终默认生效，不提供单独配置项",  # 兼容旧版展示文案兜底
         r"\[系统提示-工具提醒开始\][\s\S]*?\[系统提示-工具提醒结束\]",  # 工具提醒整块
+        # ── 一次性系统提示词清理（on_llm_request 注入到 system_prompt，不应保存到历史） ──
+        r"\[系统-Skills开始\][\s\S]*?\[系统-Skills结束\]",  # Skills 提示词整块
+        r"\[系统-Skills开始\]",  # Skills 开始标记（孤儿兜底）
+        r"\[系统-Skills结束\]",  # Skills 结束标记（孤儿兜底）
+        r"\[系统-工具调用指引开始\][\s\S]*?\[系统-工具调用指引结束\]",  # 工具调用指引整块
+        r"\[系统-工具调用指引开始\]",  # 工具调用指引开始标记（孤儿兜底）
+        r"\[系统-工具调用指引结束\]",  # 工具调用指引结束标记（孤儿兜底）
+        r"\[系统-情绪提示开始\][\s\S]*?\[系统-情绪提示结束\]",  # 情绪提示整块
+        r"\[系统-情绪提示开始\]",  # 情绪提示开始标记（孤儿兜底）
+        r"\[系统-情绪提示结束\]",  # 情绪提示结束标记（孤儿兜底）
     ]
 
     @staticmethod
@@ -369,12 +395,14 @@ class MessageCleaner:
             # 方法1: 从消息链中提取（最可靠）
             if hasattr(event, "message_obj") and hasattr(event.message_obj, "message"):
                 raw_parts = []
-                for component in event.message_obj.message:
+                for component in media_view(event.message_obj.message, self_id):
                     if isinstance(component, Plain):
                         # 纯文本组件
                         # 🔧 修复：防御性检查text是否为None，避免某些平台/情况下text为None导致消息丢失
                         if component.text is not None:
                             raw_parts.append(str(component.text))
+                    elif isinstance(component, AtAll):
+                        raw_parts.append("[At:all]")
                     elif isinstance(component, At):
                         # @组件，保留@标记
                         if hasattr(component, "qq"):
@@ -392,6 +420,46 @@ class MessageCleaner:
                     elif isinstance(component, Forward):
                         # 转发消息组件：如果未被提前解析（如转发解析功能关闭），使用占位标记
                         raw_parts.append("[转发消息]")
+                    elif Video is not None and isinstance(component, Video):
+                        # 视频组件，尝试保留路径/URL等原始信息
+                        vid_ref = (
+                            getattr(component, "file", None)
+                            or getattr(component, "path", None)
+                            or getattr(component, "url", None)
+                        )
+                        if vid_ref and str(vid_ref).strip():
+                            raw_parts.append(f"[视频: {str(vid_ref).strip()}]")
+                        else:
+                            raw_parts.append("[视频]")
+                    elif Record is not None and isinstance(component, Record):
+                        # 语音/音频组件，尝试保留路径/URL等原始信息
+                        rec_ref = (
+                            getattr(component, "url", None)
+                            or getattr(component, "file", None)
+                            or getattr(component, "path", None)
+                        )
+                        if rec_ref and str(rec_ref).strip():
+                            raw_parts.append(f"[语音: {str(rec_ref).strip()}]")
+                        else:
+                            raw_parts.append("[语音]")
+                    elif File is not None and isinstance(component, File):
+                        # 文件组件，保留文件名+路径信息
+                        file_name = getattr(component, "name", "") or ""
+                        file_ref = (
+                            getattr(component, "file_", None)
+                            or getattr(component, "url", None)
+                            or getattr(component, "file", None)
+                        )
+                        if file_name and file_ref and str(file_ref).strip():
+                            raw_parts.append(
+                                f"[文件: {file_name}, {str(file_ref).strip()}]"
+                            )
+                        elif file_name:
+                            raw_parts.append(f"[文件: {file_name}]")
+                        elif file_ref and str(file_ref).strip():
+                            raw_parts.append(f"[文件: {str(file_ref).strip()}]")
+                        else:
+                            raw_parts.append("[文件]")
 
                 if raw_parts:
                     raw_message = "".join(raw_parts).strip()
@@ -459,32 +527,13 @@ class MessageCleaner:
             # 发生错误时返回空字符串
             return ""
 
+    # 🔧 私聊版 Reply 组件 chain 提取最大递归深度
+    _REPLY_CHAIN_EXTRACT_MAX_DEPTH: int = 5
+
     @staticmethod
     def _format_reply_component(reply_component, self_id: str = None) -> str:
-        """
-        格式化引用消息组件为文本表示
-
-        🆕 统一走 `utils/reply_chain_utils.format_reply_component`：
-        与群聊一致地输出 `[引用 >>> 发送者(你)(ID:xxx): 正文]`；当 `message_str`
-        为空（被引用消息是纯图片）时下钻 `Reply.chain` 还原正文，
-        图片渲染为 `[图片]` 占位标记，避免丢失引用内容。
-
-        Args:
-            reply_component: Reply组件
-            self_id: 机器人自身ID，用于给「引用自己的消息」加 (你) 标记
-
-        Returns:
-            格式化后的引用消息文本
-        """
-        try:
-            return (
-                format_reply_component(reply_component, self_id=self_id)
-                or "[引用消息]"
-            )
-        except Exception as e:
-            if DEBUG_MODE:
-                logger.info(f"[消息清理] 格式化引用消息失败: {e}")
-            return "[引用消息]"
+        """直接渲染引用时也与图像处理链使用相同的文字和图片位置。"""
+        return format_reply(reply_component, self_id)
 
     @staticmethod
     def is_empty_at_message(raw_message: str, is_at_message: bool) -> bool:

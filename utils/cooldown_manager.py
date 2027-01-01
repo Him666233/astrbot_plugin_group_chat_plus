@@ -13,7 +13,7 @@
 5. 旧版持久化数据迁移 - 仅在升级时读取旧冷却数据并迁入内存
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 import time
@@ -769,6 +769,20 @@ class CooldownManager:
         attention_user_ids = list((attention_map or {}).keys())
         return await CooldownManager.sync_with_attention_list(
             chat_key, attention_user_ids
+        )
+
+    @staticmethod
+    async def on_attention_user_removed(chat_key: str, user_id: str) -> None:
+        """当用户从注意力追踪中被淘汰时，同步清理其冷却/待冷却状态。
+
+        由 AttentionManager 在淘汰低优先级用户时调用，
+        防止已不在追踪列表中的用户残留孤儿冷却记录。
+        """
+        await CooldownManager.remove_from_cooldown(
+            chat_key, user_id, reason="attention_evicted"
+        )
+        await CooldownManager.clear_pending_cooldown(
+            chat_key, user_id, reason="attention_evicted"
         )
 
     @staticmethod

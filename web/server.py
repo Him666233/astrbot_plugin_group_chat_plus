@@ -9,16 +9,26 @@ import os
 import re
 import json
 import shutil
-import socket
 import asyncio
+import time
 from pathlib import Path
 from typing import Any
-from aiohttp import web
+from urllib.parse import urlencode, urlsplit
+
 from astrbot.api import logger
 
-from .auth import AuthFailureReason, AuthManager
+from . import WebAuthDataError, WebDependencyError
+from .auth import AuthFailureReason, AuthManager, prepare_web_auth
 from .security import SecurityManager
+from .secure_storage import atomic_write, save_json
+from ..utils.group_policy import group_ids
+from ..utils.session_scope import raw_id, split_key
 from ..utils.probability_manager import ProbabilityManager
+
+try:
+    from aiohttp import web
+except (ImportError, OSError) as exc:
+    raise WebDependencyError("aiohttp>=3.11.18") from exc
 
 # 合法 session 名称：仅允许字母、数字、下划线、短横线、点号、感叹号
 # 禁止 .. / \ 等路径遍历字符
@@ -28,12 +38,15 @@ _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9_\-!.]+$")
 class WebPanelServer:
     """Web 配置面板服务器"""
 
-    def __init__(self, plugin, host="0.0.0.0", port=1451, data_dir: str | None = None):
+    def __init__(self, plugin, host="127.0.0.1", port=1451, data_dir: str | None = None):
         self.plugin = plugin
-        self.host = host
+        self.host = host.strip() if isinstance(host, str) else ""
         self.port = port
         self.runner = None
         self._task = None
+
+        # 先检查依赖和 TOTP 配置。失败时不迁移、不初始化、不重置任何认证文件。
+        two_factor = prepare_web_auth(plugin.config)
 
         # 使用主插件已确定的 canonical 数据目录，避免不同重启路径漂移
         self.data_dir = self._resolve_data_dir(data_dir)
@@ -41,12 +54,12 @@ class WebPanelServer:
         self._migrate_legacy_web_data()
 
         # 初始化认证管理器
-        self.auth_mgr = AuthManager(str(self.data_dir))
+        self.auth_mgr = AuthManager(str(self.data_dir), plugin.config, two_factor=two_factor)
 
         # 每次插件重载/重启时轮换 JWT secret（web端发起的除外）
         skipped = self.auth_mgr.rotate_jwt_secret()
         if not skipped:
-            logger.info("🔑 JWT secret 已轮换，所有旧登录会话已失效")
+            logger.info("Web 登录会话版本已更新，所有旧会话已失效")
 
         # 初始化安全管理器
         self.security = SecurityManager(
@@ -60,6 +73,7 @@ class WebPanelServer:
         # 静态文件目录
         self.static_dir = Path(__file__).parent / "static"
         self.template_dir = Path(__file__).parent / "templates"
+        self._error_redirect_tokens: dict[str, dict[str, Any]] = {}
 
         # 创建 aiohttp 应用
         self.app = web.Application(middlewares=[self._auth_middleware])
@@ -86,7 +100,7 @@ class WebPanelServer:
         try:
             from astrbot.core.star.star_tools import StarTools
 
-            return Path(StarTools.get_data_dir()).resolve()
+            return Path(StarTools.get_data_dir("astrbot_plugin_group_chat_plus")).resolve()
         except Exception:
             fallback = Path(__file__).parent.parent / "data"
             return fallback.resolve()
@@ -187,6 +201,21 @@ class WebPanelServer:
                 max(240, file_config.get("web_panel_anti_spider_rate_limit", 60) * 4),
             ),
             "web_panel_ip_bind_check": file_config.get("web_panel_ip_bind_check", True),
+            "web_panel_brute_force_window": file_config.get(
+                "web_panel_brute_force_window", 3600
+            ),
+            "web_panel_brute_force_rate_window": file_config.get(
+                "web_panel_brute_force_rate_window", 10
+            ),
+            "web_panel_brute_force_rate_count": file_config.get(
+                "web_panel_brute_force_rate_count", 3
+            ),
+            "web_panel_brute_force_tiers": file_config.get(
+                "web_panel_brute_force_tiers", ""
+            ),
+            "web_panel_brute_force_ban_duration": file_config.get(
+                "web_panel_brute_force_ban_duration", 0
+            ),
         }
 
     def _get_panel_version_text(self) -> str:
@@ -258,46 +287,46 @@ class WebPanelServer:
             return False, f"监听地址包含非法字符: {host!r}"
         return True, ""
 
-    def _get_client_ip(self, request: web.Request) -> str:
-        """获取客户端真实 IP，并规范化为标准形式（IPv6 压缩、IPv4 点分十进制）。
-
-        检测顺序：
-        1. 若 peername 本身不是回环地址，直接使用（直连场景）
-        2. 若 peername 是回环地址（127.x 或 ::1），说明走了反向代理，
-           按顺序尝试 X-Real-IP → X-Forwarded-For 第一段
-        3. 若配置了 web_panel_trust_proxy=True，无论 peername 如何都读取代理头
-
-        所有返回的 IP 均经过规范化，确保同一地址的不同文本表示（如
-        2001:db8::1 与 2001:db8:0:0:0:0:0:1）统一为一致的字符串形式。
-        """
+    @staticmethod
+    def _get_peer_ip(request: web.Request) -> str:
         peername = request.transport.get_extra_info("peername")
-        peer_ip = SecurityManager._normalize_ip(peername[0] if peername else "unknown")
+        return SecurityManager._normalize_ip(peername[0] if peername else "unknown")
 
-        trust_proxy = self._trust_proxy_cached
-        # 规范化后再检测回环（确保 0:0:0:0:0:0:0:1 等变体也能识别为 ::1）
-        is_loopback = peer_ip in (
-            "127.0.0.1",
-            "::1",
-            "localhost",
-        ) or peer_ip.startswith("127.")
+    def _is_trusted_proxy_peer(self, request: web.Request) -> bool:
+        """仅信任 AstrBot 管理员显式配置的前置反向代理。"""
+        return self._trust_proxy_cached is True
+
+    def _get_client_ip(self, request: web.Request) -> str:
+        """直连一律使用 socket 地址，含本机回环地址。"""
+        peer_ip = self._get_peer_ip(request)
 
         result = peer_ip
-        if trust_proxy or is_loopback:
-            real_ip = request.headers.get("X-Real-IP", "").strip()
-            if real_ip:
-                result = SecurityManager._normalize_ip(real_ip)
-            else:
-                xff = request.headers.get("X-Forwarded-For", "").strip()
-                if xff:
-                    result = SecurityManager._normalize_ip(xff.split(",")[0].strip())
+        if self._is_trusted_proxy_peer(request):
+            forwarded_ip = self._get_valid_forwarded_ip(request)
+            if forwarded_ip:
+                result = forwarded_ip
 
         return result
+
+    @staticmethod
+    def _get_valid_forwarded_ip(request: web.Request) -> str:
+        """从代理头中提取合法 IP；非法头不参与安全判断。"""
+        candidates = [
+            request.headers.get("X-Real-IP", "").strip(),
+            request.headers.get("X-Forwarded-For", "").split(",")[0].strip(),
+        ]
+        for candidate in candidates:
+            if not candidate:
+                continue
+            if SecurityManager._is_valid_ip(candidate):
+                return SecurityManager._normalize_ip(candidate)
+        return ""
 
     def _is_request_secure(self, request: web.Request) -> bool:
         """判断当前请求是否处于 HTTPS 安全上下文。"""
         if request.secure or request.scheme == "https":
             return True
-        if self._trust_proxy_cached:
+        if self._is_trusted_proxy_peer(request):
             proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip()
             if proto.lower() == "https":
                 return True
@@ -368,12 +397,53 @@ class WebPanelServer:
     # ---- 面板主页（需要 JWT 认证） ----
     _PANEL_PAGE = "/panel"
 
+    # ---- 私信功能相关配置：当前未开放，禁止通过 Web 面板开启和修改 ----
+    # 私信模块尚未完工（代码内直接 return），任何人都不应通过 Web 面板开启。
+    # 此处列出所有私信相关的配置键，通过 *_PRIVATE_CHAT_READONLY_KEYS 解包汇入
+    # _WEB_CONFIG_READONLY_KEYS，统一走只读保护逻辑。
+    # 即使持有有效 JWT token 直接调用后端 /api/config 接口，也无法修改这些配置，
+    # 从而防止任何人绕过前端 disabled 限制来开启私信功能。
+    _PRIVATE_CHAT_READONLY_KEYS = {
+        "enable_private_chat",
+        "private_enable_user_filter",
+        "private_user_filter_mode",
+        "private_user_filter_list",
+        "private_enable_message_aggregator",
+        "private_aggregator_wait_time",
+        "private_aggregator_max_messages",
+        "private_aggregator_separator",
+        "private_enable_aggregator_filter",
+        "private_aggregator_filter_mode",
+        "private_aggregator_filter_list",
+        "private_include_timestamp",
+        "private_include_sender_info",
+        "private_enable_image_processing",
+        "private_image_to_text_provider_id",
+        "private_image_to_text_prompt",
+        "private_image_to_text_timeout",
+        "private_max_images_per_message",
+        "private_enable_image_description_cache",
+        "private_image_description_cache_max_entries",
+        "private_gcp_clear_image_cache_filter_mode",
+        "private_gcp_clear_image_cache_filter_list",
+        "private_enable_command_filter",
+        "private_command_prefixes",
+        "private_enable_full_command_detection",
+        "private_full_command_list",
+        "private_enable_command_prefix_match",
+        "private_command_prefix_match_list",
+        "private_chat_enable_debug_log",
+    }
+
     # ---- 仅允许在 AstrBot 传统配置界面修改的 Web 面板安全底线配置 ----
-    _WEB_CONFIG_READONLY_KEYS = {
+    _WEB_CONFIG_READONLY_KEYS = _PRIVATE_CHAT_READONLY_KEYS.union({
+        "desktop_detected_env",
         "enable_web_panel",
         "web_panel_port",
         "web_panel_host",
         "web_panel_reset_password",
+        "web_panel_2fa_enabled",
+        "web_panel_2fa_secret",
         "web_panel_protected_ips",
         "web_panel_ip_bind_check",
         "web_panel_trust_proxy",
@@ -386,7 +456,7 @@ class WebPanelServer:
         "web_panel_brute_force_rate_count",
         "web_panel_brute_force_tiers",
         "web_panel_brute_force_ban_duration",
-    }
+    })
 
     _CHAT_HISTORY_ALLOWED_KEYS = {
         "message_str",
@@ -407,8 +477,14 @@ class WebPanelServer:
         "X-Content-Type-Options": "nosniff",
         "X-Frame-Options": "DENY",
         "X-XSS-Protection": "1; mode=block",
+        "Strict-Transport-Security": "max-age=31536000",
         "Referrer-Policy": "no-referrer",
         "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "X-Permitted-Cross-Domain-Policies": "none",
+        "X-Download-Options": "noopen",
+        "Origin-Agent-Cluster": "?1",
         "Cache-Control": "no-store, no-cache, must-revalidate, private",
     }
 
@@ -446,14 +522,221 @@ class WebPanelServer:
     )
 
     def _add_security_headers(
-        self, response: web.Response, csp: str = None
-    ) -> web.Response:
+        self, response: web.StreamResponse, csp: str = None
+    ) -> web.StreamResponse:
         """向响应添加安全头"""
         for k, v in self._SECURITY_HEADERS.items():
             response.headers[k] = v
         if csp:
             response.headers["Content-Security-Policy"] = csp
         return response
+
+    def _http_found(self, location: str) -> web.HTTPFound:
+        """创建带统一安全响应头的 302 跳转。"""
+        response = web.HTTPFound(location)
+        return self._add_security_headers(response)
+
+    @staticmethod
+    def _is_cross_site_fetch(request: web.Request) -> bool:
+        """识别浏览器 Fetch Metadata 标记的跨站请求。
+
+        缺失 Sec-Fetch-* 头时不拦截，兼容旧浏览器和非浏览器客户端。
+        允许普通 GET/HEAD 页面导航，拒绝跨站 API、表单提交和子资源请求。
+        """
+        site = request.headers.get("Sec-Fetch-Site", "").lower()
+        if site != "cross-site":
+            return False
+        mode = request.headers.get("Sec-Fetch-Mode", "").lower()
+        if request.method in {"GET", "HEAD"} and mode == "navigate":
+            return False
+        return True
+
+    @staticmethod
+    def _normalize_origin(origin: str) -> tuple[str, str] | None:
+        """规范化 Origin/Referer 的 scheme + host，用于同源校验。"""
+        try:
+            parsed = urlsplit(origin.strip())
+            host = parsed.hostname
+            port = parsed.port
+        except Exception:
+            return None
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"} or not parsed.netloc or not host:
+            return None
+        if parsed.username or parsed.password:
+            return None
+        host = host.lower().rstrip(".")
+        netloc = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        if port is not None and not (
+            (scheme == "http" and port == 80)
+            or (scheme == "https" and port == 443)
+        ):
+            netloc = f"{netloc}:{port}"
+        return scheme, netloc
+
+    @staticmethod
+    def _is_safe_host_header(host: str) -> bool:
+        """Host/X-Forwarded-Host 只接受常规主机名、IP 和端口字符。"""
+        if not host or len(host) > 255:
+            return False
+        forbidden = ("\x00", "\r", "\n", "\t", " ", "/", "\\", "?", "#", "@")
+        if any(c in host for c in forbidden):
+            return False
+        return bool(re.fullmatch(r"[A-Za-z0-9.\-_\[\]:]+", host))
+
+    def _expected_request_origin(self, request: web.Request) -> tuple[str, str] | None:
+        """根据当前请求上下文计算服务端认可的同源来源。"""
+        host = request.headers.get("Host", "").split(",")[0].strip()
+        if self._is_trusted_proxy_peer(request):
+            forwarded_host = (
+                request.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
+            )
+            if forwarded_host:
+                host = forwarded_host
+        if not self._is_safe_host_header(host):
+            return None
+        scheme = "https" if self._is_request_secure(request) else "http"
+        return self._normalize_origin(f"{scheme}://{host}")
+
+    def _is_cross_origin_unsafe_request(self, request: web.Request) -> bool:
+        """拒绝带跨源 Origin/Referer 的写操作，补强 CSRF/伪造请求防护。"""
+        if request.method in {"GET", "HEAD", "OPTIONS"}:
+            return False
+        expected = self._expected_request_origin(request)
+        if expected is None:
+            return True
+        origin = request.headers.get("Origin", "").strip()
+        if origin:
+            return self._normalize_origin(origin) != expected
+        referer = request.headers.get("Referer", "").strip()
+        if referer:
+            return self._normalize_origin(referer) != expected
+        return False
+
+    @staticmethod
+    def _parse_json_object(raw: str) -> dict | None:
+        body = json.loads(raw)
+        if not isinstance(body, dict):
+            return None
+        json.dumps(body, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        return body
+
+    @staticmethod
+    async def _read_json_object(request: web.Request) -> dict | None:
+        """读取 JSON 请求体，只有对象类型才视为合法业务输入。"""
+        try:
+            return WebPanelServer._parse_json_object(await request.text())
+        except Exception:
+            return None
+
+    @staticmethod
+    async def _read_optional_json_object(request: web.Request) -> dict | None:
+        """读取可选 JSON 对象；空请求体视为空对象，非法非空请求体拒绝。"""
+        if not request.can_read_body:
+            return {}
+        try:
+            raw = await request.text()
+        except Exception:
+            return None
+        if not raw.strip():
+            return {}
+        try:
+            return WebPanelServer._parse_json_object(raw)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _clean_text(value, max_len: int = 256) -> str:
+        """清洗短文本输入，避免控制字符进入持久化数据或前端展示。"""
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            value = str(value)
+        value = value.replace("\x00", "").replace("\r", " ").replace("\n", " ")
+        return value.strip()[:max_len]
+
+    @staticmethod
+    def _parse_int_query(
+        request: web.Request, name: str, default: int, min_value: int, max_value: int
+    ) -> int:
+        try:
+            value = int(request.query.get(name, default))
+        except (TypeError, ValueError):
+            return default
+        return max(min_value, min(max_value, value))
+
+    def _redirect_page_error_if_needed(
+        self, path: str, ip: str, response: web.StreamResponse
+    ) -> web.StreamResponse:
+        """普通页面 403/404 使用统一错误页；API 和静态资源保持原始响应。"""
+        if (
+            response.status in {403, 404}
+            and not path.startswith("/api/")
+            and not path.startswith("/static/")
+            and not path.startswith(self._PANEL_STATIC_PREFIX)
+            and path != "/error"
+        ):
+            raise self._http_found(
+                self._issue_error_redirect_url(str(response.status), ip=ip)
+            )
+        return response
+
+    @staticmethod
+    def _is_direct_api_navigation(request: web.Request) -> bool:
+        """识别浏览器地址栏/文档导航式 API 访问。
+
+        面板内部 fetch 会显式声明 application/json；地址栏直接打开通常带
+        Sec-Fetch-Mode: navigate / Sec-Fetch-Dest: document 或 Accept: text/html。
+        这不是认证边界，只用于避免直接打开 API 时渲染 JSON 数据。
+        """
+        if not request.path.startswith("/api/"):
+            return False
+
+        sec_mode = request.headers.get("Sec-Fetch-Mode", "").lower()
+        sec_dest = request.headers.get("Sec-Fetch-Dest", "").lower()
+        if sec_mode == "navigate" or sec_dest == "document":
+            return True
+
+        accept = request.headers.get("Accept", "").lower()
+        requested_with = request.headers.get("X-Requested-With", "").lower()
+        wants_html = "text/html" in accept
+        wants_json = "application/json" in accept
+        return wants_html and not wants_json and requested_with != "xmlhttprequest"
+
+    def _empty_error_redirect_response(self, code: str, ip: str = "") -> web.Response:
+        """返回空 302，只通过 Location 指向统一错误页，不携带响应体。"""
+        response = web.Response(status=302)
+        response.headers["Location"] = self._issue_error_redirect_url(code, ip=ip)
+        return self._add_security_headers(response)
+
+    def _block_spider_request(
+        self,
+        request: web.Request,
+        path: str,
+        ip: str,
+        reason: str,
+        is_direct_api_navigation: bool,
+    ) -> web.StreamResponse:
+        """统一处理防爬虫命中后的封禁、日志和响应。"""
+        note = self.security.get_auto_ban_note(reason)
+        self.security.auto_ban_spider(ip, reason)
+        self.security.log_access(ip, request.method, path, 403, note=note)
+
+        # /error 是拦截结果页本身，不能再重定向到 /error，避免循环。
+        if path == "/error":
+            response = web.Response(status=403)
+            response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+            return self._add_security_headers(response)
+
+        if not path.startswith("/api/"):
+            raise self._http_found(self._issue_error_redirect_url("blocked", ip=ip))
+        if is_direct_api_navigation:
+            response = self._empty_error_redirect_response("403", ip=ip)
+            response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+            return response
+        response = web.Response(status=403)
+        response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+        return self._add_security_headers(response)
 
     @staticmethod
     def _generate_nonce() -> str:
@@ -490,7 +773,7 @@ class WebPanelServer:
 
     @web.middleware
     async def _auth_middleware(self, request: web.Request, handler):
-        """安全中间件：路径校验 → robots.txt → 防爬虫 → IP 过滤 → 会话认证"""
+        """安全中间件：路径校验 → robots 固定响应/记频 → IP过滤 → 防爬虫指纹 → 会话解析 → 速率 → 授权分流"""
         ip = self._get_client_ip(request)
         path = request.path
         user_agent = request.headers.get("User-Agent", "")
@@ -503,10 +786,23 @@ class WebPanelServer:
             or "%2e" in path.lower()
             or "%2f" in path.lower()
         ):
+            access_note = "路径遍历攻击尝试"
+            if self.security.anti_spider_enabled:
+                spider_reason = f"非法路径特征: {path[:120]}"
+                self.security.auto_ban_spider(ip, spider_reason)
+                access_note = (
+                    f"{access_note} | {self.security.get_auto_ban_note(spider_reason)}"
+                )
             self.security.log_access(
-                ip, request.method, path, 400, note="路径遍历攻击尝试"
+                ip, request.method, path, 400, note=access_note
             )
-            return web.json_response({"ok": False, "msg": "非法请求"}, status=400)
+            if not path.startswith("/api/"):
+                raise self._http_found(
+                    self._issue_error_redirect_url("400", reason="非法请求", ip=ip)
+                )
+            response = web.json_response({"ok": False, "msg": "非法请求"}, status=400)
+            response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+            return self._add_security_headers(response)
 
         _LOGIN_PUBLIC_STATIC = (
             "/static/css/main.css",
@@ -515,15 +811,57 @@ class WebPanelServer:
             "/static/js/api.js",
             "/static/js/bg-animation.js",
         )
-        if path in _LOGIN_PUBLIC_STATIC:
-            response = await handler(request)
-            return self._add_security_headers(response)
+        is_login_public_static = path in _LOGIN_PUBLIC_STATIC
+        is_robots_txt = path == "/robots.txt"
 
-        if path == "/robots.txt":
-            return web.Response(
+        if is_robots_txt:
+            # robots.txt 是唯一允许爬虫读取的协议页：始终直接返回固定文本，
+            # 不参与 IP 封禁、黑白名单和防爬拦截响应，确保被封 IP 也能读到协议。
+            # 同时保留匿名速率记账；命中后只记录/封禁，不替换响应内容。
+            access_note = ""
+            if self.security.anti_spider_enabled:
+                is_spider, spider_reason = self.security.check_spider_rate_limit(ip)
+                if is_spider:
+                    self.security.auto_ban_spider(ip, spider_reason)
+                    access_note = (
+                        f"{self.security.get_auto_ban_note(spider_reason)} | "
+                        "robots.txt 始终返回固定协议文本"
+                    )
+            response = web.Response(
                 text=self.security.get_robots_txt(),
                 content_type="text/plain",
             )
+            response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+            self.security.log_access(
+                ip, request.method, path, response.status, note=access_note
+            )
+            return self._add_security_headers(response)
+
+        if self._is_cross_site_fetch(request):
+            self.security.log_access(
+                ip,
+                request.method,
+                path,
+                403,
+                note="跨站请求被 Fetch Metadata 策略拒绝",
+            )
+            response = web.Response(status=403)
+            response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+            return self._add_security_headers(response)
+
+        if self._is_cross_origin_unsafe_request(request):
+            self.security.log_access(
+                ip,
+                request.method,
+                path,
+                403,
+                note="跨源写请求被 Origin/Referer 同源策略拒绝",
+            )
+            response = web.Response(status=403)
+            response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+            return self._add_security_headers(response)
+
+        is_direct_api_navigation = self._is_direct_api_navigation(request)
 
         # IP 检查前置于面板静态资源和内部路由，确保被封禁/黑名单 IP
         # 即使持有有效 token 也无法访问面板的任何资源或数据。
@@ -535,37 +873,22 @@ class WebPanelServer:
                     ip, request.method, path, 403, note=f"IP 拦截: {reason}"
                 )
                 if not path.startswith("/api/"):
-                    raise web.HTTPFound("/error?code=blocked")
-                else:
-                    return web.json_response(
-                        {"ok": False, "msg": "访问被拒绝", "blocked": True}, status=403
+                    raise self._http_found(
+                        self._issue_error_redirect_url("blocked", ip=ip)
                     )
+                if is_direct_api_navigation:
+                    return self._empty_error_redirect_response("403", ip=ip)
+                else:
+                    return self._add_security_headers(web.Response(status=403))
 
-        if path.startswith(self._PANEL_STATIC_PREFIX):
-            token = self._extract_token(request)
-            if not token:
-                self.security.log_access(
-                    ip, request.method, path, 403, note="未授权访问面板静态资源"
-                )
-                return web.Response(status=403, text="Forbidden")
-            verify_ip = self._ip_bind_check_cached and ip or None
-            auth_result = self.auth_mgr.verify_token(token, current_ip=verify_ip)
-            if not auth_result.ok:
-                self.security.log_access(
-                    ip, request.method, path, 403, note="无效 token 访问面板静态资源"
-                )
-                return web.Response(status=403, text="Forbidden")
-            request["user"] = auth_result.payload
-            request["client_ip"] = ip
-            response = await handler(request)
-            self.security.log_access(ip, request.method, path, response.status)
-            return self._add_security_headers(response)
-
-        if path.startswith("/static/") and path not in _LOGIN_PUBLIC_STATIC:
-            self.security.log_access(
-                ip, request.method, path, 403, note="拒绝直接访问内部静态资源"
+        if self.security.anti_spider_enabled and path != "/error":
+            is_spider, spider_reason = self.security.check_spider_signature(
+                ip, path, user_agent
             )
-            return web.Response(status=403, text="Forbidden")
+            if is_spider:
+                return self._block_spider_request(
+                    request, path, ip, spider_reason, is_direct_api_navigation
+                )
 
         auth_token = self._extract_token(request)
         verify_ip = ip if self._ip_bind_check_cached else None
@@ -578,8 +901,9 @@ class WebPanelServer:
             )
 
         if self.security.anti_spider_enabled:
-            is_auto_refresh = request.headers.get("X-GCP-Auto-Refresh") == "1"
-            if auth_result and auth_result.ok:
+            # /error 是公开结果页，统一使用匿名防爬阈值，避免错误页访问口径
+            # 被是否携带有效 cookie 改变；也避免错误页进入已登录请求窗口。
+            if auth_result and auth_result.ok and path != "/error":
                 session_id = (
                     auth_result.session.get("sid") if auth_result.session else ""
                 )
@@ -588,33 +912,66 @@ class WebPanelServer:
                     session_id,
                     path,
                     is_heartbeat=is_heartbeat,
-                    is_auto_refresh=is_auto_refresh,
                 )
                 if hit_limit:
-                    note = self.security.get_auto_ban_note(limit_reason)
-                    self.security.auto_ban_spider(ip, limit_reason)
-                    self.security.log_access(ip, request.method, path, 403, note=note)
-                    return web.json_response(
-                        {"ok": False, "msg": "访问被拒绝", "blocked": True}, status=403
+                    return self._block_spider_request(
+                        request, path, ip, limit_reason, is_direct_api_navigation
                     )
             else:
-                # /error 页面不触发反爬虫检查，避免重定向循环
-                if path != "/error":
-                    is_spider, spider_reason = self.security.check_spider(
-                        ip, path, user_agent
+                is_spider, spider_reason = self.security.check_spider_rate_limit(ip)
+                if is_spider:
+                    return self._block_spider_request(
+                        request, path, ip, spider_reason, is_direct_api_navigation
                     )
-                    if is_spider:
-                        note = self.security.get_auto_ban_note(spider_reason)
-                        self.security.auto_ban_spider(ip, spider_reason)
-                        self.security.log_access(
-                            ip, request.method, path, 403, note=note
-                        )
-                        if not path.startswith("/api/"):
-                            raise web.HTTPFound("/error?code=blocked")
-                        return web.json_response(
-                            {"ok": False, "msg": "访问被拒绝", "blocked": True},
-                            status=403,
-                        )
+
+        if is_direct_api_navigation:
+            self.security.log_access(
+                ip,
+                request.method,
+                path,
+                302,
+                note="手动访问 API 路径，已完成安全检查并转到无权限错误页",
+            )
+            return self._empty_error_redirect_response("403", ip=ip)
+
+        # 临时密码登录只用于改密，不授予读取数据、写配置或重载的权限。
+        if (auth_result and auth_result.ok and not self.auth_mgr.password_changed
+                and path not in self._PUBLIC_PATHS and not is_login_public_static
+                and path not in {"/api/auth/change-password", "/api/auth/verify", "/api/auth/logout"}):
+            if path == self._PANEL_PAGE:
+                raise self._http_found("/")
+            self.security.log_access(ip, request.method, path, 403, note="请先修改初始密码")
+            return self._add_security_headers(web.json_response(
+                {"ok": False, "msg": "请先修改初始密码"}, status=403,
+            ))
+
+        if path.startswith(self._PANEL_STATIC_PREFIX):
+            if not auth_token:
+                self.security.log_access(
+                    ip, request.method, path, 403, note="未授权访问面板静态资源"
+                )
+                raise self._http_found(self._issue_error_redirect_url("403", ip=ip))
+            if not auth_result or not auth_result.ok:
+                self.security.log_access(
+                    ip, request.method, path, 403, note="无效 token 访问面板静态资源"
+                )
+                raise self._http_found(self._issue_error_redirect_url("403", ip=ip))
+            request["user"] = auth_result.payload
+            request["auth_session"] = auth_result.session
+            request["client_ip"] = ip
+            response = await handler(request)
+            self.security.log_access(ip, request.method, path, response.status)
+            return self._add_security_headers(response)
+
+        if path.startswith("/static/") and path not in _LOGIN_PUBLIC_STATIC:
+            self.security.log_access(
+                ip, request.method, path, 403, note="拒绝直接访问内部静态资源"
+            )
+            raise self._http_found(self._issue_error_redirect_url("403", ip=ip))
+
+        if is_login_public_static:
+            response = await handler(request)
+            return self._add_security_headers(response)
 
         if path in self._PUBLIC_PATHS:
             response = await handler(request)
@@ -622,73 +979,77 @@ class WebPanelServer:
             self.security.log_access(
                 ip, request.method, path, response.status, note=access_note
             )
-            if path in {"/", "/error"}:
-                return self._add_security_headers(response)
-            return response
+            return self._add_security_headers(response)
 
         if path == self._PANEL_PAGE:
+            # 区分系统跳转（带 ?from=login）与用户手动访问（无标记）
+            is_system_redirect = request.rel_url.query.get("from") == "login"
+
+            if not is_system_redirect:
+                # 手动访问：跳转到登录页，由 checkExistingSession() 验证
+                # token 后自动跳回。不清除 cookie，以便登录页判断会话有效性。
+                self.security.log_access(
+                    ip, request.method, path, 302, note="手动访问面板页，跳转登录页校验"
+                )
+                raise self._http_found("/")
+
+            # 系统跳转：正常认证流程
             if not auth_result or not auth_result.ok:
-                response = web.HTTPFound("/")
+                response = self._http_found("/")
                 self._clear_auth_cookie(request, response)
                 return response
             request["user"] = auth_result.payload
             request["client_ip"] = ip
             response = await handler(request)
             self.security.log_access(ip, request.method, path, response.status)
+            response = self._redirect_page_error_if_needed(path, ip, response)
             return self._add_security_headers(response)
 
         if not auth_token:
             self.security.log_access(ip, request.method, path, 401)
             if not path.startswith("/api/"):
-                return web.HTTPFound("/")
+                raise self._http_found(self._issue_error_redirect_url("404", ip=ip))
             logger.info(
                 f"🔒 未登录请求: {request.method} {path} ({ip}) — "
                 f"This 401 is expected when no valid session exists; the frontend will redirect to login."
             )
-            return web.json_response({"ok": False, "msg": "未登录"}, status=401)
+            return self._add_security_headers(web.Response(status=401))
 
         if not auth_result or not auth_result.ok:
             self.security.log_access(ip, request.method, path, 401)
-            if not path.startswith("/api/"):
-                response = web.HTTPFound("/")
-                self._clear_auth_cookie(request, response)
-                return response
             reason_code = (
                 auth_result.reason
                 if auth_result
                 else AuthFailureReason.SIGNATURE_INVALID
             )
-            msg = "登录已失效，请重新登录"
-            if reason_code == AuthFailureReason.IP_CHANGED:
-                msg = "您的 IP 地址已变更，为安全起见请重新登录"
-            elif reason_code == AuthFailureReason.SERVER_RESTART:
-                msg = "服务已重启，请重新登录"
-            elif reason_code == AuthFailureReason.PASSWORD_CHANGED:
-                msg = "密码已修改，请重新登录"
-            elif reason_code == AuthFailureReason.PASSWORD_RESET:
-                msg = "密码已重置，请重新登录"
+            if not path.startswith("/api/"):
+                response = self._http_found(
+                    self._issue_error_redirect_url("404", ip=ip)
+                )
+                self._clear_auth_cookie(request, response)
+                return response
             logger.info(
                 f"🔒 会话失效请求: {request.method} {path} ({ip}) reason={reason_code} — "
                 f"Session invalidated ({reason_code}), redirecting to login. 会话已失效（{reason_code}），将跳转至登录页。"
             )
-            response = web.json_response(
-                {"ok": False, "msg": msg, "reason": reason_code},
-                status=401,
-            )
+            response = web.Response(status=401)
             self._clear_auth_cookie(request, response)
-            return response
+            return self._add_security_headers(response)
 
         request["user"] = auth_result.payload
         request["auth_session"] = auth_result.session
         request["client_ip"] = ip
-        response = await handler(request)
+        try:
+            response = await handler(request)
+        except web.HTTPException as exc:
+            response = exc
         access_note = request.get("access_note", "")
         self.security.log_access(
             ip, request.method, path, response.status, note=access_note
         )
-        if path.startswith("/api/"):
-            self._add_security_headers(response)
-        return response
+        if not path.startswith("/api/"):
+            response = self._redirect_page_error_if_needed(path, ip, response)
+        return self._add_security_headers(response)
 
     def _extract_token(self, request: web.Request) -> str | None:
         """从 HttpOnly Cookie 优先提取 JWT token，兼容 Authorization 头。"""
@@ -807,77 +1168,14 @@ class WebPanelServer:
 
         for attempt in range(1, self.MAX_RETRY + 1):
             try:
-                self.runner = web.AppRunner(self.app)
+                self.runner = web.AppRunner(self.app, access_log=None)
                 await self.runner.setup()
-                # 监听地址为通配符（0.0.0.0 或 ::）时使用 None 启用双栈，
-                # 同时监听 IPv4 和 IPv6 所有网络接口
-                _host: str | None = self.host
-                if self.host in ("0.0.0.0", "::"):
-                    _host = None
-                site = web.TCPSite(self.runner, _host, self.port)
+                # 尊重管理员选择的地址族，不能把 IPv4 通配地址扩大到 IPv6，反之亦然。
+                site = web.TCPSite(self.runner, self.host, self.port)
                 await site.start()
-                # 收集本机所有 IPv4 和 IPv6 地址
-                _ips_v4: list[str] = []
-                _ips_v6: list[str] = []
-                try:
-                    for _info in socket.getaddrinfo(socket.gethostname(), None):
-                        _ip = _info[4][0]
-                        if _info[0] == socket.AF_INET:
-                            if _ip not in _ips_v4:
-                                _ips_v4.append(_ip)
-                        elif _info[0] == socket.AF_INET6:
-                            # 过滤链路本地地址和重复项
-                            if not _ip.startswith("fe80:") and _ip not in _ips_v6:
-                                _ips_v6.append(_ip)
-                except Exception:
-                    pass
-                if not _ips_v4:
-                    _ips_v4 = ["127.0.0.1"]
-                _lines = [
-                    "",
-                    "  ✨✨✨",
-                    "  Group Chat Plus Web 面板已启动，可访问",
-                    "",
-                    f"   ➜  本地:  http://localhost:{self.port}",
-                    f"   ➜  本地:  http://127.0.0.1:{self.port}",
-                ]
-                for _ip in _ips_v4:
-                    if _ip != "127.0.0.1":
-                        _lines.append(f"   ➜  内网:  http://{_ip}:{self.port}")
-                for _ip in _ips_v6:
-                    # IPv6 URL 必须加方括号
-                    _lines.append(f"   ➜  内网:  http://[{_ip}]:{self.port}")
+                # 按实际绑定地址报告。启动不访问第三方网络，不记录客户端查询串。
+                logger.info(f"Chat Plus Web 面板已启动，监听 {self.runner.addresses}")
 
-                # 尝试获取公网 IP（多来源去重）
-                _public_ips: list[str] = []
-                try:
-                    import aiohttp
-
-                    async with aiohttp.ClientSession() as _session:
-                        for _url in (
-                            "https://api.ipify.org",
-                            "https://ifconfig.me/ip",
-                            "https://icanhazip.com",
-                        ):
-                            try:
-                                async with _session.get(
-                                    _url,
-                                    timeout=aiohttp.ClientTimeout(total=3),
-                                ) as _resp:
-                                    if _resp.status == 200:
-                                        _ip = (await _resp.text()).strip()
-                                        if _ip not in _public_ips:
-                                            _public_ips.append(_ip)
-                            except Exception:
-                                continue
-                except Exception:
-                    pass
-                for _ip in _public_ips:
-                    _lines.append(f"   ➜  公网:  http://{_ip}:{self.port}")
-
-                _lines.append("")
-                logger.info("\n".join(_lines))
-                # 启动日志自动清理任务
                 self._start_log_cleaner()
                 # 启动请求追踪数据定期清理任务（释放长期无活动 IP 的滑动窗口内存）
                 self._start_tracking_cleanup()
@@ -1007,6 +1305,7 @@ class WebPanelServer:
             while True:
                 await asyncio.sleep(3600)
                 self.security.cleanup_stale_tracking_data(max_age_seconds=3600)
+                self.auth_mgr.cleanup_sessions()
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -1040,41 +1339,52 @@ class WebPanelServer:
     # ==================== 页面 Handler ====================
 
     def _render_login_page(self) -> str:
-        """渲染登录页，按需注入旧版密码文件升级提醒"""
+        """渲染登录页。
+
+        旧版密码文件升级提醒会显示在登录页，但只展示安全的相对路径。
+        """
         login_file = self.template_dir / "login.html"
         try:
             content = login_file.read_text(encoding="utf-8")
         except Exception:
             return ""
 
+        notice = ""
         legacy_root_auth = self.data_dir / "auth.json"
         canonical_auth = self.data_dir / "web_data" / "auth.json"
-        notice_html = ""
-        if legacy_root_auth.exists() and canonical_auth.exists():
-            legacy_rel = self._safe_display_path(legacy_root_auth)
-            canonical_rel = self._safe_display_path(canonical_auth)
-            notice_html = (
-                '<div class="login-upgrade-notice">'
-                "<strong>⚠️ 旧版本升级提醒</strong>"
-                "<p>检测到插件数据根目录仍存在旧版 <code>auth.json</code>，当前 Web 面板实际使用的是 <code>web_data/auth.json</code>。</p>"
-                "<p>旧版本密码加密方式较弱（PBKDF2-SHA256），且新版本自动升级加密规则对旧文件无效。</p>"
-                f"<p>旧文件位置：<code>{legacy_rel}</code><br>当前使用位置：<code>{canonical_rel}</code></p>"
-                '<p class="legacy-warn-delete">建议直接手动删除旧版本密码文件</p>'
-                "</div>"
+        if legacy_root_auth.exists() and legacy_root_auth != canonical_auth:
+            legacy_display = html.escape(
+                self._safe_display_path(legacy_root_auth), quote=True
             )
-        elif legacy_root_auth.exists():
-            legacy_rel = self._safe_display_path(legacy_root_auth)
-            canonical_rel = self._safe_display_path(canonical_auth)
-            notice_html = (
-                '<div class="login-upgrade-notice">'
-                "<strong>⚠️ 旧版本升级提醒</strong>"
-                "<p>检测到插件数据根目录仍存在旧版 <code>auth.json</code>，但当前 <code>web_data/auth.json</code> 还不存在。</p>"
-                f"<p>如需沿用旧密码，请先将 <code>{legacy_rel}</code> "
-                f"移动到 <code>{canonical_rel}</code> 后再升级/启动，否则系统会重新生成默认密码。</p>"
-                "</div>"
+            canonical_display = html.escape(
+                self._safe_display_path(canonical_auth), quote=True
             )
 
-        return content.replace("__LEGACY_AUTH_NOTICE__", notice_html)
+            if canonical_auth.exists():
+                notice = f"""
+                <div class="login-upgrade-notice" role="status">
+                    <strong>检测到旧版密码文件</strong>
+                    <p>当前版本使用 <code>{canonical_display}</code>，旧版 <code>{legacy_display}</code> 仍然存在。</p>
+                    <p>旧版 PBKDF2 密码文件不会自动覆盖当前文件；如已确认当前密码可用，建议删除旧文件以避免混淆。</p>
+                    <p class="legacy-warn-delete">请确认后再删除旧文件。</p>
+                </div>"""
+            else:
+                notice = f"""
+                <div class="login-upgrade-notice" role="alert">
+                    <strong>检测到旧版密码文件</strong>
+                    <p>旧版 <code>{legacy_display}</code> 仍然存在，但当前版本使用的 <code>{canonical_display}</code> 不存在。</p>
+                    <p>如需沿用旧密码，请先将旧文件移动到 <code>{canonical_display}</code>，再升级或启动。</p>
+                    <p class="legacy-warn-delete">否则系统可能生成新的默认密码。</p>
+                </div>"""
+
+        otp = ""
+        if self.auth_mgr.two_factor.enabled:
+            otp = (
+                '<input type="text" id="login-otp" inputmode="numeric" maxlength="6" '
+                'autocomplete="one-time-code" aria-label="二次验证动态码" '
+                'placeholder="验证器的 6 位动态码" required>'
+            )
+        return content.replace("__OTP_INPUT__", otp).replace("__LEGACY_AUTH_NOTICE__", notice)
 
     @staticmethod
     def _safe_display_path(full_path: Path) -> str:
@@ -1157,14 +1467,113 @@ class WebPanelServer:
             return web.FileResponse(logo)
         return web.Response(status=404)
 
+    def _cleanup_error_redirect_tokens(self, now: float | None = None):
+        """清理过期的一次性错误页跳转令牌。"""
+        if not self._error_redirect_tokens:
+            return
+        current = time.time() if now is None else now
+        expired = [
+            token
+            for token, info in self._error_redirect_tokens.items()
+            if float(info.get("expires_at", 0) or 0) <= current
+        ]
+        for token in expired:
+            self._error_redirect_tokens.pop(token, None)
+
+    def _issue_error_redirect_url(
+        self, code: str, reason: str = "", ip: str = ""
+    ) -> str:
+        """生成系统错误跳转 URL。
+
+        _err_token 是一次性的：首次打开表示系统跳转并直接停留在错误页；
+        刷新或手动复制该 URL 时令牌已失效，会重新按当前 IP 状态分流。
+        """
+        now = time.time()
+        self._cleanup_error_redirect_tokens(now)
+        token = os.urandom(16).hex()
+        self._error_redirect_tokens[token] = {
+            "code": code,
+            "reason": reason,
+            "ip": SecurityManager._normalize_ip(ip) if ip else "",
+            "expires_at": now + 60,
+        }
+        return "/error?" + urlencode({"code": code, "_err_token": token})
+
+    def _consume_error_redirect_token(
+        self, token: str | None, code: str, ip: str = ""
+    ) -> dict[str, Any] | None:
+        """消费一次性错误页跳转令牌。"""
+        if not token:
+            return None
+        now = time.time()
+        self._cleanup_error_redirect_tokens(now)
+        info = self._error_redirect_tokens.pop(token, None)
+        if not info:
+            return None
+        if float(info.get("expires_at", 0) or 0) <= now:
+            return None
+        if info.get("code") != code:
+            return None
+        expected_ip = str(info.get("ip") or "")
+        current_ip = SecurityManager._normalize_ip(ip) if ip else ""
+        if expected_ip and expected_ip != current_ip:
+            return None
+        return info
+
+    @staticmethod
+    def _get_error_page_view(code: str) -> dict[str, str]:
+        """返回错误页的后端渲染文案，避免页面展示依赖前端脚本。"""
+        if code == "blocked":
+            return {
+                "icon": "🚫",
+                "badge": "403 BLOCKED",
+                "title": "访问被拒绝",
+                "desc": "您的 IP 地址无法访问此面板，可能已被封禁或不在访问名单中。",
+                "box_class": "box--blocked",
+            }
+        if code == "403":
+            return {
+                "icon": "🔒",
+                "badge": "403 FORBIDDEN",
+                "title": "禁止访问",
+                "desc": "您没有权限访问此资源。",
+                "box_class": "box--forbidden",
+            }
+        if code == "400":
+            return {
+                "icon": "⚠️",
+                "badge": "400 BAD REQUEST",
+                "title": "请求无效",
+                "desc": "请求格式不合法或包含不可接受的路径。",
+                "box_class": "box--forbidden",
+            }
+        if code == "404":
+            return {
+                "icon": "🔍",
+                "badge": "404 NOT FOUND",
+                "title": "页面不存在",
+                "desc": "您访问的页面不存在，请检查地址是否正确。",
+                "box_class": "box--notfound",
+            }
+        return {
+            "icon": "⚠️",
+            "badge": "ERROR",
+            "title": "访问出错",
+            "desc": "发生了一个错误，请联系管理员。",
+            "box_class": "",
+        }
+
+    @staticmethod
+    def _json_for_inline_script(value: str) -> str:
+        """生成可安全放入内联脚本的 JSON 字面量。"""
+        return json.dumps(str(value), ensure_ascii=False).replace("</", "<\\/")
+
     def _load_error_page(self, code: str, reason: str = "") -> str:
         """
         加载统一错误页 HTML（从 error.html 模板文件读取）。
 
-        error.html 通过 URL 参数展示错误信息，但作为后备方案，
-        此方法也直接将 code/reason 内联到页面，避免二次请求。
-        模板内的 JS 会读取自身内嵌的数据（而非 URL 参数），
-        保证即使在无法发起额外请求的情况下也能正常显示。
+        error.html 只展示后端注入的 code/reason，不读取 URL 中的
+        reason 参数，避免手动构造错误页参数造成反射展示。
 
         安全考量：reason 仅作为文本内容展示，不含任何内部路由或代码结构信息。
         blocked 类型强制清空 reason，防止向内网被封禁者泄露封禁机制细节。
@@ -1173,63 +1582,98 @@ class WebPanelServer:
 
         if code == "blocked":
             reason = ""
+        view = self._get_error_page_view(code)
 
         error_file = self.template_dir / "error.html"
         try:
             content = error_file.read_text(encoding="utf-8")
-            # 将 code 和 reason 注入到模板的占位符中
+            # 将错误页核心内容在后端直接渲染，前端脚本只作为辅助增强。
             safe_reason = html_mod.escape(reason)
-            content = content.replace("__ERROR_CODE__", html_mod.escape(code))
-            content = content.replace("__ERROR_REASON__", safe_reason)
+            content = content.replace(
+                "__ERROR_CODE_JSON__", self._json_for_inline_script(code)
+            )
+            content = content.replace(
+                "__ERROR_REASON_JSON__", self._json_for_inline_script(reason)
+            )
+            content = content.replace("__ERROR_ICON__", html_mod.escape(view["icon"]))
+            content = content.replace("__ERROR_BADGE__", html_mod.escape(view["badge"]))
+            content = content.replace("__ERROR_TITLE__", html_mod.escape(view["title"]))
+            content = content.replace("__ERROR_DESC__", html_mod.escape(view["desc"]))
+            content = content.replace(
+                "__ERROR_BOX_CLASS__", html_mod.escape(view["box_class"])
+            )
+            content = content.replace(
+                "__ERROR_REASON_VISIBLE__",
+                "visible" if reason and code != "blocked" else "",
+            )
+            content = content.replace("__ERROR_REASON_TEXT__", safe_reason)
             return content
         except Exception as e:
             logger.debug(f"🌐 加载 error.html 失败: {e}，使用内联备用页面")
             safe_reason = html_mod.escape(reason)
+            safe_title = html_mod.escape(view["title"])
+            safe_desc = html_mod.escape(view["desc"])
+            safe_icon = html_mod.escape(view["icon"])
             return f"""<!DOCTYPE html>
 <html lang="zh-CN">
-<head><meta charset="UTF-8"><title>访问出错</title>
+<head><meta charset="UTF-8"><title>{safe_title}</title>
 <style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
 background:#0f0f1a;color:#e8e8f0;font-family:sans-serif;}}
 .box{{text-align:center;max-width:480px;padding:48px 32px;background:#1a1a2e;
 border-radius:16px;border:1px solid rgba(255,80,80,0.3);}}
 h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 .icon{{font-size:64px;}}</style></head>
-<body><div class="box"><div class="icon">🚫</div>
-<h1>访问出错</h1><p>{safe_reason or "请联系管理员。"}</p></div></body></html>"""
+<body><div class="box"><div class="icon">{safe_icon}</div>
+<h1>{safe_title}</h1><p>{safe_reason or safe_desc}</p></div></body></html>"""
 
     async def _handle_error_page(self, request: web.Request):
         """统一错误/拦截页面（公开路由，无需认证），使用 nonce-based CSP"""
         code = request.rel_url.query.get("code", "error")
-        reason = request.rel_url.query.get("reason", "")
-
+        reason = ""
         ip = self._get_client_ip(request)
-        if ip:
-            allowed, block_reason = self.security.check_ip_allowed(ip)
-            if not allowed:
-                # IP 仍被封禁，强制显示 blocked 页面
-                code = "blocked"
-                reason = block_reason
-            elif code == "blocked":
-                # IP 未被封禁但访问了 blocked 页面 → 跳转
-                token = self._extract_token(request)
-                if token:
-                    verify_ip = ip if self._ip_bind_check_cached else None
-                    auth_result = self.auth_mgr.verify_token(
-                        token, current_ip=verify_ip
-                    )
-                    if auth_result.ok:
-                        raise web.HTTPFound("/panel")
-                raise web.HTTPFound("/")
+        redirect_info = self._consume_error_redirect_token(
+            request.rel_url.query.get("_err_token"), code, ip=ip
+        )
+
+        if redirect_info is not None:
+            # 错误原因只信任服务端一次性令牌中保存的值，不反射 URL 参数。
+            reason = str(redirect_info.get("reason") or "")
+        else:
+            if ip:
+                allowed, block_reason = self.security.check_ip_allowed(ip)
+                if not allowed:
+                    # IP 被封禁：若 URL 未带 blocked 参数则先跳转过去
+                    if code != "blocked":
+                        raise self._http_found("/error?code=blocked")
+                    # 已在 blocked 页面，直接展示
+                    reason = block_reason
+                else:
+                    # IP 正常，跳转离开手动访问/刷新后的错误页
+                    if code == "blocked":
+                        # 曾被封禁现已解封 → 尝试直接跳转面板
+                        token = self._extract_token(request)
+                        if token:
+                            verify_ip = ip if self._ip_bind_check_cached else None
+                            auth_result = self.auth_mgr.verify_token(
+                                token, current_ip=verify_ip
+                            )
+                            if auth_result.ok:
+                                raise self._http_found("/panel?from=login")
+                    raise self._http_found("/")
 
         html_content = self._load_error_page(code, reason)
         nonce = self._generate_nonce()
         html_content = self._inject_nonce(html_content, nonce)
         csp = self._build_csp(nonce, self._CSP_ERROR_TEMPLATE)
+        status_code = (
+            403 if code in {"blocked", "403"} else (404 if code == "404" else 400)
+        )
         response = web.Response(
             text=html_content,
             content_type="text/html",
-            status=403 if code == "blocked" else (404 if code == "404" else 400),
+            status=status_code,
         )
+        response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
         return self._add_security_headers(response, csp)
 
     # ==================== 会话 Key 规范化工具 ====================
@@ -1240,16 +1684,28 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
         格式: {platform}_{chat_type}_{chat_id}，chat_id 自身可含下划线。
         非复合格式返回 (None, None, key)。
         """
-        parts = key.split("_", 2)
-        if len(parts) >= 3:
-            return parts[0], parts[1], parts[2]
-        return None, None, key
+        return split_key(key)
 
     @staticmethod
     def _extract_chat_id(key: str) -> str:
         """从任意格式 key 中提取纯 chat_id。"""
         _, _, chat_id = WebPanelServer._split_compound_key(key)
         return chat_id
+
+    def _session_label(self, key: str) -> str:
+        """页面显示群号、来源实例和账号，所有操作仍传完整内部键。"""
+        platform, kind, local_id = split_key(key)
+        if kind != "group":
+            return key
+        group = raw_id(local_id)
+        meta = getattr(self.plugin, "_chat_key_platform_meta", {}).get(key)
+        if meta:
+            instance = meta.get("platform_id", platform)
+            account = meta.get("self_id") or "未知账号"
+            return f"群 {group} · {instance} · 机器人 {account} · {local_id[-6:]}"
+        if group != local_id:
+            return f"群 {group} · {platform} · 离线 {local_id[-6:]}"
+        return f"{key}（旧记录，未关联账号）"
 
     def _build_chat_id_to_compound_map(self) -> dict[str, set[str]]:
         """构建 chat_id → {compound_keys} 的反向映射。
@@ -1266,6 +1722,8 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
                 cid_map.setdefault(cid, set()).add(key)
 
         # 复合 key 运行时来源
+        for key in getattr(self.plugin, "_chat_key_platform_meta", {}):
+            _add(key)
         for key in self._safe_get_attention_map():
             _add(key)
         for key in self._safe_get_proactive_states():
@@ -1321,6 +1779,7 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
         """
         sessions = set()
         # 注意力数据
+        sessions.update(getattr(self.plugin, "_chat_key_platform_meta", {}))
         for key in self._safe_get_attention_map():
             sessions.add(key)
         # 主动对话状态
@@ -1390,13 +1849,26 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
             s_str = str(s)
             if not s_str.strip():
                 continue
-            if not _SAFE_SESSION_RE.match(s_str):
+            if not _SAFE_SESSION_RE.fullmatch(s_str):
                 logger.debug(f"🌐 跳过不合规的会话 key: {s_str!r}")
                 continue
             filtered.add(s_str)
         return filtered
 
     # ==================== 认证 Handler ====================
+
+    @staticmethod
+    def _auth_unavailable(request, exc):
+        """服务自身故障不计入用户登录失败次数，客户端只接收通用提示。"""
+        request["access_note"] = "面板认证服务不可用"
+        if isinstance(exc, WebDependencyError):
+            logger.error(f"Chat Plus Web 认证服务不可用。{exc}")
+        else:
+            logger.error("Chat Plus Web 认证记录异常，请检查认证数据备份或从 AstrBot 重置密码。")
+        return web.json_response(
+            {"ok": False, "msg": "认证服务暂不可用，请联系管理员检查 AstrBot 日志。"},
+            status=503,
+        )
 
     async def _handle_login(self, request: web.Request):
         """登录（含暴力破解防护）"""
@@ -1405,37 +1877,43 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
         locked, wait_seconds = self.security.check_brute_force(ip)
         if locked:
             logger.warning(
-                f"🔒 IP {ip} 因多次密码错误被暂时锁定，需等待 {wait_seconds} 秒"
+                f"🔒 IP {ip} 因多次登录验证失败被暂时锁定，需等待 {wait_seconds} 秒"
             )
             request["access_note"] = f"登录失败：已被暂时锁定（需等待{wait_seconds}秒）"
             return web.json_response(
                 {
                     "ok": False,
-                    "msg": f"密码错误次数过多，请等待 {wait_seconds} 秒后再试",
+                    "msg": f"登录失败次数过多，请等待 {wait_seconds} 秒后再试",
                     "locked": True,
                     "wait_seconds": wait_seconds,
                 },
                 status=429,
             )
 
-        try:
-            body = await request.json()
-        except Exception:
+        body = await self._read_json_object(request)
+        if body is None:
             return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
 
         password = body.get("password", "")
         if not password:
             return web.json_response({"ok": False, "msg": "请输入密码"}, status=400)
+        if not isinstance(password, str) or len(password) > 128:
+            return web.json_response({"ok": False, "msg": "密码过长"}, status=400)
 
-        device_id = request.cookies.get("gcp_device_id", "") or body.get(
-            "device_id", ""
+        device_id = self._clean_text(
+            request.cookies.get("gcp_device_id", "") or body.get("device_id", ""),
+            128,
         )
-        login_result = self.auth_mgr.login(
-            password,
-            client_ip=ip if self._ip_bind_check_cached else None,
-            device_id=device_id,
-            user_agent=request.headers.get("User-Agent", ""),
-        )
+        try:
+            login_result = await self.auth_mgr.login(
+                password,
+                otp=body.get("otp", ""),
+                client_ip=ip if self._ip_bind_check_cached else None,
+                device_id=device_id,
+                user_agent=request.headers.get("User-Agent", ""),
+            )
+        except (WebDependencyError, WebAuthDataError) as exc:
+            return self._auth_unavailable(request, exc)
         if login_result is None:
             result = self.security.record_login_failure(ip)
             action = result.get("action", "recorded")
@@ -1443,26 +1921,40 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
             lock_seconds = result.get("lock_seconds", 0)
 
             # 构建访问日志附注（平台日志由 security.record_login_failure 统一管理）
-            if action == "rate_ban":
+            if action == "protected":
+                note = "登录失败：登录验证失败（受保护IP，未计入锁定/封禁）"
+            elif action == "rate_ban":
+                ban_blocked = result.get("ban_blocked", False)
+                ban_note = (
+                    "封禁被安全策略阻止"
+                    if ban_blocked
+                    else "已封禁IP"
+                )
                 note = (
-                    f"登录失败：密码错误（频率异常，第{attempts}次，"
-                    f"{result.get('rate_window', 0)}秒内失败{result.get('rate_count', 0)}次，已封禁IP）"
+                    f"登录失败：登录验证失败（频率异常，第{attempts}次，"
+                    f"{result.get('rate_window', 0)}秒内失败{result.get('rate_count', 0)}次，{ban_note}）"
                 )
             elif action == "permanent_ban":
-                note = f"登录失败：密码错误（第{attempts}次，已达最大阈值，已封禁IP）"
+                ban_blocked = result.get("ban_blocked", False)
+                ban_note = (
+                    "封禁被安全策略阻止"
+                    if ban_blocked
+                    else "已封禁IP"
+                )
+                note = f"登录失败：登录验证失败（第{attempts}次，已达最大阈值，{ban_note}）"
             elif action == "tier_lock":
-                note = f"登录失败：密码错误（第{attempts}次，已锁定{lock_seconds}秒）"
+                note = f"登录失败：登录验证失败（第{attempts}次，已锁定{lock_seconds}秒）"
             else:
-                note = f"登录失败：密码错误（第{attempts}次）"
+                note = f"登录失败：登录验证失败（第{attempts}次）"
 
             request["access_note"] = note
 
             if result.get("banned"):
                 ban_duration = self.security.brute_force_ban_duration
                 msg = (
-                    "密码错误次数过多，IP 已被封禁"
+                    "登录失败次数过多，IP 已被封禁"
                     if ban_duration == 0
-                    else f"密码错误次数过多，IP 已被封禁 {ban_duration} 秒"
+                    else f"登录失败次数过多，IP 已被封禁 {ban_duration} 秒"
                 )
                 return web.json_response(
                     {
@@ -1474,17 +1966,36 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
                     status=429,
                 )
 
+            if result.get("ban_blocked"):
+                try:
+                    fallback_wait = int(self.security.brute_force_rate_window)
+                except (TypeError, ValueError):
+                    fallback_wait = 1
+                wait_seconds = max(int(lock_seconds or 0), fallback_wait, 1)
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "msg": (
+                            f"登录失败次数过多（第{attempts}次），"
+                            "请稍后再试"
+                        ),
+                        "locked": True,
+                        "wait_seconds": wait_seconds,
+                    },
+                    status=429,
+                )
+
             if lock_seconds > 0:
                 return web.json_response(
                     {
                         "ok": False,
-                        "msg": f"密码错误次数过多，请等待 {lock_seconds} 秒后再试",
+                        "msg": f"登录失败次数过多，请等待 {lock_seconds} 秒后再试",
                         "locked": True,
                         "wait_seconds": lock_seconds,
                     },
                     status=429,
                 )
-            return web.json_response({"ok": False, "msg": "密码错误"}, status=401)
+            return web.json_response({"ok": False, "msg": "登录验证失败，请核对凭据或稍后使用新的动态码"}, status=401)
 
         self.security.reset_login_failures(ip)
         response = web.json_response(
@@ -1514,30 +2025,130 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
             {
                 "ok": True,
                 "password_changed": self.auth_mgr.password_changed,
+                "two_factor_enabled": self.auth_mgr.two_factor.enabled,
             }
         )
 
     async def _handle_change_password(self, request: web.Request):
         """修改密码（需要持有有效 token）"""
-        try:
-            body = await request.json()
-        except Exception:
+        ip = self._get_client_ip(request)
+        locked, wait_seconds = self.security.check_brute_force(ip)
+        if locked:
+            logger.warning(
+                f"🔒 IP {ip} 因多次密码错误被暂时锁定，拒绝修改密码校验，需等待 {wait_seconds} 秒"
+            )
+            request["access_note"] = (
+                f"修改密码失败：已被暂时锁定（需等待{wait_seconds}秒）"
+            )
+            return web.json_response(
+                {
+                    "ok": False,
+                    "msg": f"密码错误次数过多，请等待 {wait_seconds} 秒后再试",
+                    "locked": True,
+                    "wait_seconds": wait_seconds,
+                },
+                status=429,
+            )
+
+        body = await self._read_json_object(request)
+        if body is None:
             return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
 
         old_pw = body.get("old_password", "")
         new_pw = body.get("new_password", "")
+        if not isinstance(old_pw, str) or not isinstance(new_pw, str):
+            return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
         if not old_pw or not new_pw:
             return web.json_response(
                 {"ok": False, "msg": "请填写旧密码和新密码"}, status=400
             )
-        if len(new_pw) < 6:
-            return web.json_response({"ok": False, "msg": "新密码至少6位"}, status=400)
+        if len(new_pw) < 8:
+            return web.json_response({"ok": False, "msg": "新密码至少8位"}, status=400)
         if len(new_pw) > 128:
             return web.json_response({"ok": False, "msg": "新密码过长"}, status=400)
 
-        if not self.auth_mgr.change_password(old_pw, new_pw):
+        if len(old_pw) > 128 or not new_pw.strip():
+            return web.json_response({"ok": False, "msg": "密码格式无效"}, status=400)
+        if old_pw == new_pw:
+            return web.json_response({"ok": False, "msg": "请使用与原密码不同的新密码"}, status=400)
+
+        try:
+            changed = await self.auth_mgr.change_password(old_pw, new_pw)
+        except (WebDependencyError, WebAuthDataError) as exc:
+            return self._auth_unavailable(request, exc)
+        if not changed:
+            result = self.security.record_login_failure(ip)
+            action = result.get("action", "recorded")
+            attempts = result.get("attempts", 0)
+            lock_seconds = result.get("lock_seconds", 0)
+            if action == "protected":
+                request["access_note"] = "修改密码失败：旧密码错误（受保护IP，未计入锁定/封禁）"
+            elif action == "rate_ban":
+                request["access_note"] = (
+                    f"修改密码失败：旧密码错误（频率异常，第{attempts}次，"
+                    f"{result.get('rate_window', 0)}秒内失败{result.get('rate_count', 0)}次）"
+                )
+            elif action == "permanent_ban":
+                request["access_note"] = (
+                    f"修改密码失败：旧密码错误（第{attempts}次，已达最大阈值）"
+                )
+            elif action == "tier_lock":
+                request["access_note"] = (
+                    f"修改密码失败：旧密码错误（第{attempts}次，已锁定{lock_seconds}秒）"
+                )
+            else:
+                request["access_note"] = f"修改密码失败：旧密码错误（第{attempts}次）"
+
+            if result.get("banned"):
+                ban_duration = self.security.brute_force_ban_duration
+                msg = (
+                    "密码错误次数过多，IP 已被封禁"
+                    if ban_duration == 0
+                    else f"密码错误次数过多，IP 已被封禁 {ban_duration} 秒"
+                )
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "msg": msg,
+                        "locked": True,
+                        "wait_seconds": lock_seconds,
+                    },
+                    status=429,
+                )
+
+            if result.get("ban_blocked"):
+                wait_seconds = max(
+                    int(lock_seconds or 0),
+                    int(self.security.brute_force_rate_window or 0),
+                    1,
+                )
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "msg": (
+                            f"密码错误次数过多（第{attempts}次），"
+                            "请稍后再试"
+                        ),
+                        "locked": True,
+                        "wait_seconds": wait_seconds,
+                    },
+                    status=429,
+                )
+
+            if lock_seconds > 0:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "msg": f"密码错误次数过多，请等待 {lock_seconds} 秒后再试",
+                        "locked": True,
+                        "wait_seconds": lock_seconds,
+                    },
+                    status=429,
+                )
+
             return web.json_response({"ok": False, "msg": "旧密码错误"}, status=401)
 
+        self.security.reset_login_failures(ip)
         response = web.json_response(
             {
                 "ok": True,
@@ -1623,34 +2234,35 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
         return {}
 
     def _get_config_file_path(self) -> str:
-        """获取插件真实配置文件路径（兼容不同 AstrBot 版本）"""
-        # 优先从 AstrBotConfig 对象上拿 config_path 属性
-        if hasattr(self.plugin.config, "config_path"):
-            return self.plugin.config.config_path
-        # 回退：手动拼接
-        try:
-            from astrbot.core.config import get_astrbot_config_path
+        """优先使用加载器给出的路径。回退时跟随平台数据根目录和实际安装目录名。"""
+        configured = getattr(self.plugin.config, "config_path", None)
+        if isinstance(configured, (str, os.PathLike)) and configured:
+            return os.fspath(configured)
 
-            config_dir = get_astrbot_config_path()
-            return os.path.join(
-                config_dir,
-                "astrbot_plugin_group_chat_plus_config.json",
-            )
-        except Exception as e:
-            logger.debug(f"🌐 获取配置路径失败，使用默认回退: {e}")
-        # 最终回退
-        return os.path.join(
-            "data",
-            "config",
-            "astrbot_plugin_group_chat_plus_config.json",
-        )
+        # 4.30.5 的 StarManager 按插件目录名生成配置文件，可能与元数据名不同。
+        filename = f"{Path(__file__).parent.parent.name}_config.json"
+        try:
+            from astrbot.core.utils.astrbot_path import get_astrbot_config_path
+        except ImportError:
+            try:
+                from astrbot.core.config import get_astrbot_config_path
+            except ImportError:
+                # 仅缺少平台路径接口的旧版需要按启动环境回退。
+                root = os.environ.get("ASTRBOT_ROOT")
+                if not root and os.environ.get("ASTRBOT_DESKTOP_CLIENT") == "1":
+                    root = Path.home() / ".astrbot"
+                return str(Path(root or Path.cwd()).resolve() / "data" / "config" / filename)
+        return os.path.join(get_astrbot_config_path(), filename)
 
     def _read_config_file(self) -> dict:
         """直接从配置文件读取当前配置"""
         config_path = self._get_config_file_path()
         try:
             with open(config_path, "r", encoding="utf-8-sig") as f:
-                return json.load(f)
+                config = json.load(f)
+                if not isinstance(config, dict):
+                    raise ValueError("配置文件必须是 JSON 对象")
+                return config
         except FileNotFoundError:
             logger.warning(f"🌐 配置文件不存在: {config_path}")
             return {}
@@ -1684,12 +2296,23 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
     def _get_path_under_root(self, root: Path, rel_path: str) -> Path | None:
         """将相对路径解析到安全根目录下，若越界则返回 None。"""
-        if not rel_path or ".." in rel_path or "\\" in rel_path:
+        if not isinstance(rel_path, str) or not rel_path or ".." in rel_path or "\\" in rel_path:
             return None
-        if not self._SAFE_PATH_RE.match(rel_path):
+        if not self._SAFE_PATH_RE.fullmatch(rel_path):
             return None
-        target = root / rel_path
-        return target if self._is_path_within_root(root, target) else None
+        parts = rel_path.split("/")
+        if any(not part or part.startswith(".") or part.endswith(".") or
+               part.casefold() == "web_data" or self._is_protected_file(part) for part in parts):
+            return None
+        try:
+            target = root.joinpath(*parts)
+            if target.resolve() != target.absolute() or not self._is_path_within_root(root, target):
+                return None
+            if target.exists() and (not target.is_file() or target.stat().st_nlink != 1):
+                return None
+            return target
+        except (OSError, ValueError, RuntimeError):
+            return None
 
     def _get_known_sessions(self) -> set[str]:
         """收集当前系统已知的会话 ID（运行态 + 历史文件）。"""
@@ -1716,7 +2339,7 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
     def _require_known_session(self, session: str) -> tuple[bool, str]:
         """校验会话名合法且已存在于系统已知会话集合中。"""
-        if not session or not _SAFE_SESSION_RE.match(session):
+        if not session or not _SAFE_SESSION_RE.fullmatch(session):
             return False, "无效的会话名称"
         if session not in self._get_known_sessions():
             return False, f"会话不存在: {session}"
@@ -1770,11 +2393,10 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
     def _normalize_session_scope(self, session: str) -> tuple[str, str | None]:
         """将 session 标识解析为统一的 chat_key 与原始 chat_id。"""
-        if not session or not _SAFE_SESSION_RE.match(session):
+        if not session or not _SAFE_SESSION_RE.fullmatch(session):
             return session, None
-        parts = session.split("_", 2)
-        if len(parts) >= 3:
-            platform_name, chat_type, chat_id = parts[0], parts[1], parts[2]
+        platform_name, chat_type, chat_id = split_key(session)
+        if platform_name:
             is_private = chat_type == "private"
             return ProbabilityManager.get_chat_key(
                 platform_name, is_private, chat_id
@@ -1789,29 +2411,45 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
             candidates.append(legacy_path)
         for path in candidates:
             if path.exists():
-                return path
-        return candidates[0]
+                if self._is_path_within_root(self.data_dir, path):
+                    return path
+                logger.warning(f"🌐 跳过越界图片缓存路径: {path}")
+        default_path = candidates[0]
+        if self._is_path_within_root(self.data_dir, default_path):
+            return default_path
+        logger.warning(f"🌐 默认图片缓存路径越界，已拒绝: {default_path}")
+        return None
 
     def _clear_image_cache_storage(self) -> bool:
         """仅清理图片描述缓存文件，不影响其他功能文件。"""
         cache_file = self._resolve_image_cache_file()
         if cache_file is None or not cache_file.exists():
             return False
+        if not cache_file.is_file() or cache_file.is_symlink():
+            logger.warning(f"🌐 拒绝清理不安全的图片缓存路径: {cache_file}")
+            return False
         cache_file.unlink()
         return True
 
     def _write_config_file(self, config_data: dict) -> bool:
-        """直接写入配置文件"""
-        config_path = self._get_config_file_path()
+        """三个配置写入口共同校验只读字段，禁止覆盖损坏或不存在的配置。"""
+        path = Path(self._get_config_file_path())
         try:
-            os.makedirs(os.path.dirname(config_path), exist_ok=True)
-            with open(config_path, "w", encoding="utf-8-sig") as f:
-                json.dump(config_data, f, indent=2, ensure_ascii=False)
+            original = path.read_bytes()
+            current = json.loads(original.decode("utf-8-sig"))
+            if not isinstance(current, dict):
+                return False
+            for key in self._WEB_CONFIG_READONLY_KEYS:
+                if (key in config_data) != (key in current):
+                    return False
+                if type(config_data.get(key)) is not type(current.get(key)) or config_data.get(key) != current.get(key):
+                    return False
+            save_json(path, config_data, expected=original)
             self._config_file_cache = dict(config_data)
-            logger.info(f"🌐 配置已写入: {config_path}")
+            logger.info("Web 面板已保存插件配置")
             return True
-        except Exception as e:
-            logger.error(f"🌐 写入配置文件失败: {e}")
+        except (OSError, TypeError, ValueError) as exc:
+            logger.error(f"Web 配置写入失败，已保留原文件（{type(exc).__name__}）")
             return False
 
     def _build_protected_file_message(self, action: str) -> str:
@@ -1822,9 +2460,15 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
             return "此文件属于核心安全文件，不允许通过 Web 端修改。"
         return "此文件属于核心安全文件，不允许通过 Web 端删除。"
 
+    def _prepare_visible_config(self, values: dict) -> None:
+        """只处理响应副本。配置文件可能只读，仍保留旧机器的路径或先前强制模式。"""
+        values.pop("web_panel_2fa_secret", None)
+        values["desktop_detected_env"] = getattr(self.plugin, "desktop_detected_env", "none")
+
     async def _handle_get_config(self, request: web.Request):
         """获取完整配置（从文件读取真实值 + schema）"""
-        schema = self._load_schema()
+        schema = dict(self._load_schema())
+        schema.pop("web_panel_2fa_secret", None)
         file_config = self._read_config_file()
 
         # 用 schema 默认值填充缺失项
@@ -1835,10 +2479,12 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
             else:
                 current[key] = schema[key].get("default")
 
+        self._prepare_visible_config(current)
         return web.json_response(
             {
                 "ok": True,
                 "schema": schema,
+                "readonly_keys": sorted(self._WEB_CONFIG_READONLY_KEYS.intersection(schema)),
                 "config": current,
                 "config_file_name": os.path.basename(self._get_config_file_path()),
                 "is_desktop": getattr(self.plugin, "is_desktop_mode", False),
@@ -1854,15 +2500,25 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
     async def _handle_put_config(self, request: web.Request):
         """批量更新配置值（直接写入配置文件）"""
-        try:
-            body = await request.json()
-        except Exception:
+        body = await self._read_json_object(request)
+        if body is None:
             return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
 
+        if set(body) - {"config"}:
+            return web.json_response({"ok": False, "msg": "仅允许提交 config 对象"}, status=403)
         updates = body.get("config", {})
+        if not isinstance(updates, dict):
+            return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
         if not updates:
             return web.json_response({"ok": False, "msg": "无更新内容"}, status=400)
 
+        error = self._apply_config_updates(updates)
+        if error is not None:
+            return error
+        return web.json_response({"ok": True, "msg": "配置已保存到文件（需重载插件生效）"})
+
+    def _apply_config_updates(self, updates: dict) -> web.Response | None:
+        """配置、保存并重载、IP 设置使用同一条校验和写入路径，整批拒绝越权修改。"""
         schema = self._load_schema()
         errors = []
         forbidden_keys = []
@@ -1879,6 +2535,14 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
             expected_type = schema[key].get("type", "string")
             if not self._validate_value(value, expected_type):
                 errors.append(f"{key}: 类型不匹配，期望 {expected_type}")
+                continue
+            options = schema[key].get("options")
+            if options and value not in options:
+                errors.append(f"{key} 不是可选值")
+                continue
+            security_error = self._validate_web_security_update(key, value)
+            if security_error:
+                errors.append(security_error)
                 continue
             validated[key] = value
 
@@ -1908,27 +2572,14 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
         # 如果安全相关配置发生变化，立即生效（无需重启）
         security_keys = {
-            "web_panel_ip_mode",
-            "web_panel_ip_list",
-            "web_panel_protected_ips",
-            "web_panel_anti_spider",
-            "web_panel_anti_spider_rate_limit",
-            "web_panel_anti_spider_ban_duration",
-            "web_panel_ip_bind_check",
-            "web_panel_brute_force_window",
-            "web_panel_brute_force_rate_window",
-            "web_panel_brute_force_rate_count",
-            "web_panel_brute_force_tiers",
-            "web_panel_brute_force_ban_duration",
+            "web_panel_ip_mode", "web_panel_ip_list", "web_panel_anti_spider",
+            "web_panel_anti_spider_rate_limit", "web_panel_anti_spider_ban_duration",
+            "web_panel_authenticated_rate_limit",
         }
-        if security_keys & set(validated.keys()):
+        if security_keys.intersection(validated):
             self.security.update_config(file_config)
             self._invalidate_trust_proxy_cache()
-            logger.info("🔒 安全配置已实时更新")
-
-        return web.json_response(
-            {"ok": True, "msg": "配置已保存到文件（需重载插件生效）"}
-        )
+        return None
 
     def _validate_value(self, value, expected_type: str) -> bool:
         """校验配置值类型"""
@@ -1942,65 +2593,68 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
             return isinstance(value, str)
         if expected_type == "list":
             return isinstance(value, list)
-        return True
+        return False
+
+    @staticmethod
+    def _validate_web_security_update(key: str, value) -> str:
+        """校验允许通过 Web 修改的安全配置，防止直调 API 写入异常值。"""
+        if key == "enabled_groups_mode" and value not in ("whitelist", "blacklist"):
+            return "群聊名单模式只能为 whitelist 或 blacklist"
+        if key == "enabled_groups":
+            try:
+                group_ids(value)
+            except ValueError as exc:
+                return str(exc)
+        if key == "web_panel_ip_mode":
+            valid_modes = {"disabled", "whitelist", "blacklist"}
+            if value not in valid_modes:
+                return f"{key}: 必须是 {', '.join(sorted(valid_modes))} 之一"
+        if key in {
+            "web_panel_anti_spider_rate_limit",
+            "web_panel_anti_spider_ban_duration",
+            "web_panel_authenticated_rate_limit",
+        }:
+            if not isinstance(value, int) or isinstance(value, bool):
+                return f"{key}: 必须是正整数"
+            if value < 1:
+                return f"{key}: 必须大于或等于 1"
+        if key == "web_panel_ip_list":
+            if not isinstance(value, list):
+                return f"{key}: 必须是数组"
+            for idx, item in enumerate(value):
+                if not isinstance(item, str):
+                    return f"{key}[{idx}]: 必须是 IP 地址字符串"
+                if any(ch in item for ch in ("\x00", "\n", "\r")):
+                    return f"{key}[{idx}]: 包含非法控制字符"
+                item = item.strip()
+                if not item:
+                    return f"{key}[{idx}]: IP 地址不能为空"
+                if SecurityManager._is_network_notation(item):
+                    return f"{key}[{idx}]: 不支持 CIDR 网段，请填写单个 IPv4/IPv6 地址"
+                if not SecurityManager._is_valid_ip(item):
+                    return f"{key}[{idx}]: 不是合法的 IPv4/IPv6 地址"
+        return ""
 
     async def _handle_reload(self, request: web.Request):
         """保存配置并重载插件（非重启 AstrBot）"""
         # 1. 先读取前端传来的最新配置并写入文件
-        try:
-            body = await request.json()
-            updates = body.get("config", {}) if body else {}
-        except Exception:
-            updates = {}
+        body = await self._read_optional_json_object(request)
+        if body is None:
+            return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
+        if set(body) - {"config"}:
+            return web.json_response({"ok": False, "msg": "仅允许提交 config 对象"}, status=403)
+        updates = body.get("config", {})
+        if not isinstance(updates, dict):
+            return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
 
         if updates:
-            schema = self._load_schema()
-            file_config = self._read_config_file()
-            forbidden_keys = []
-            validation_errors = []
-            validated_updates = {}
-            for key, value in updates.items():
-                if key not in schema:
-                    validation_errors.append(f"未知配置项: {key}")
-                    continue
-                if key in self._WEB_CONFIG_READONLY_KEYS:
-                    forbidden_keys.append(key)
-                    continue
-                expected_type = schema[key].get("type", "string")
-                if not self._validate_value(value, expected_type):
-                    validation_errors.append(f"{key}: 类型不匹配，期望 {expected_type}")
-                    continue
-                validated_updates[key] = value
+            error = self._apply_config_updates(updates)
+            if error is not None:
+                return error
 
-            if forbidden_keys:
-                return web.json_response(
-                    {
-                        "ok": False,
-                        "msg": "以下配置仅允许在 AstrBot 传统配置界面修改: "
-                        + ", ".join(forbidden_keys),
-                    },
-                    status=403,
-                )
-
-            if validation_errors:
-                return web.json_response(
-                    {"ok": False, "msg": "; ".join(validation_errors)},
-                    status=400,
-                )
-
-            file_config.update(validated_updates)
-            if not self._write_config_file(file_config):
-                return web.json_response(
-                    {"ok": False, "msg": "写入配置文件失败"}, status=500
-                )
-
-        # 2. 延迟重载：先返回响应，再触发插件重载
-        # 不能在 handler 中直接 await reload()，因为 reload 会调用
-        # terminate() 停止 web 服务器，导致当前 HTTP 连接断开，
-        # 后续的 load() 可能永远不会执行（插件只关不开）
+        # 返回 HTTP 响应后再重载，避免插件关闭服务器时中断当前连接。
         try:
             # 标记本次重启由 Web 面板发起，使 JWT secret 不会被轮换（保持登录态）
-            self.auth_mgr.mark_web_initiated_reload()
             self._create_deferred_reload_task()
             msg = "配置已保存，插件正在重载..." if updates else "插件正在重载..."
             logger.info("🌐 Web 面板触发插件重载（延迟执行）...")
@@ -2050,7 +2704,11 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
         try:
             with open(config_path, "r", encoding="utf-8-sig") as f:
-                content = f.read()
+                exported = json.load(f)
+                if not isinstance(exported, dict):
+                    raise ValueError("插件配置格式错误")
+                self._prepare_visible_config(exported)
+                content = json.dumps(exported, ensure_ascii=False, indent=2, allow_nan=False)
         except PermissionError:
             logger.error(f"下载配置文件失败：权限不足 — {config_path}")
             request["access_note"] = f"下载配置文件失败：权限不足 ({filename})"
@@ -2064,7 +2722,7 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
             )
             request["access_note"] = f"下载配置文件失败：读取错误 ({filename})"
             return web.json_response(
-                {"ok": False, "msg": f"读取配置文件失败: {e}"},
+                {"ok": False, "msg": "读取配置文件失败"},
                 status=500,
             )
 
@@ -2097,201 +2755,34 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
         now = __import__("time").time()
         self._restart_status["operation"] = operation
         self._restart_status["status"] = status
+        if status in ("pending", "in_progress", "success"):
+            self._restart_status["error"] = None
         if status == "pending":
             self._restart_status["triggered_at"] = now
         if status in ("success", "failed"):
             self._restart_status["completed_at"] = now
         if error is not None:
-            self._restart_status["error"] = error
-
-    def _generate_jwt_token_from_dbc(self, dbc: dict) -> str:
-        """从 dbc 字典签发 JWT（不依赖 self.plugin，延迟任务中安全使用）。"""
-        import jwt as _jwt
-        import datetime as _dt
-
-        jwt_secret = dbc.get("jwt_secret", "")
-        if not jwt_secret:
-            raise ValueError("jwt_secret 不在 dashboard 配置中")
-        payload = {
-            "username": dbc.get("username", "astrbot"),
-            "exp": _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=7),
-        }
-        return _jwt.encode(payload, jwt_secret, algorithm="HS256")
-
-    # ==================== 延迟重载/重启 ====================
+            self._restart_status["error"] = "操作失败，请查看服务器日志"
 
     def _create_deferred_reload_task(self):
-        """创建延迟插件重载任务（确保 HTTP 响应先发出）
-
-        任务内部先 sleep 等待响应发送完毕，再通过 AstrBot 仪表盘
-        REST API 触发插件重载。使用独立的 HTTP 会话，不受插件
-        terminate() 的影响。
-        """
-        # 在插件被终止前，提前捕获仪表盘连接信息
-        host = self.plugin.host
-        port = self.plugin.port
-        dbc = dict(self.plugin.dbc)
-
+        """响应发出后再重载自身，避免在请求处理栈中停止服务器。"""
+        pending = getattr(self, "_reload_task", None)
+        if pending is not None and not pending.done():
+            return
         self._reset_restart_status()
         self._set_restart_status("reload", "pending")
+        self._reload_task = asyncio.create_task(self._do_deferred_reload())
 
-        task = asyncio.ensure_future(self._do_deferred_reload(host, port, dbc))
-        # 保持强引用，避免 Python 3.12+ 的 Task GC 警告
-        self._deferred_tasks = getattr(self, "_deferred_tasks", set())
-        self._deferred_tasks.add(task)
-        task.add_done_callback(self._deferred_tasks.discard)
-
-    async def _do_deferred_reload(self, host, port, dbc):
-        """延迟执行的插件重载
-
-        优先通过 AstrBot 仪表盘 REST API（公开稳定接口）触发重载，
-        降级使用 context._star_manager.reload()（私有属性，可能随版本变动）。
-        """
-        await asyncio.sleep(1.0)  # 等待 HTTP 响应完全发出
-
+    async def _do_deferred_reload(self):
+        await asyncio.sleep(0.6)
         self._set_restart_status("reload", "in_progress")
-
-        # ---- 主路径：通过 AstrBot 仪表盘 REST API ----
         try:
-            import aiohttp as _aiohttp
-
-            async with _aiohttp.ClientSession() as session:
-                # JWT 优先：通过 jwt_secret 直接签发 token
-                token = None
-                try:
-                    token = self._generate_jwt_token_from_dbc(dbc)
-                except Exception as jwt_e:
-                    logger.warning(
-                        f"jwt_secret 生成 token 失败（重载）: {jwt_e}，尝试密码登录..."
-                    )
-
-                if not token:
-                    # 降级：密码登录（旧版 AstrBot v3）
-                    login_url = f"http://{host}:{port}/api/auth/login"
-                    async with session.post(
-                        login_url,
-                        json={"username": dbc["username"], "password": dbc["password"]},
-                    ) as resp:
-                        data = await resp.json()
-                        token = (
-                            data.get("data", {}).get("token")
-                            if isinstance(data, dict)
-                            else None
-                        )
-                        if not token:
-                            raise RuntimeError(f"登录响应格式错误: {data}")
-
-                # 调用仪表盘的插件重载 API
-                reload_url = f"http://{host}:{port}/api/plugin/reload"
-                async with session.post(
-                    reload_url,
-                    json={"name": "astrbot_plugin_group_chat_plus"},
-                    headers={"Authorization": f"Bearer {token}"},
-                ) as resp:
-                    data = await resp.json()
-                    if data.get("status") == "ok":
-                        logger.info("🌐 插件重载成功（通过仪表盘 API）")
-                        self._set_restart_status("reload", "success")
-                        return
-                    else:
-                        raise RuntimeError(f"仪表盘返回: {data.get('message', data)}")
-        except Exception as e:
-            logger.warning(f"🌐 通过仪表盘 API 重载失败: {e}，尝试降级方案...")
-
-        # ---- 降级路径：直接调用 star_manager（私有 API） ----
-        try:
-            star_manager = self.plugin.context._star_manager
-            if star_manager is None:
-                raise RuntimeError("无法获取插件管理器")
-            success, err_msg = await star_manager.reload(
-                "astrbot_plugin_group_chat_plus"
-            )
-            if success:
-                logger.info("🌐 插件重载成功（通过 star_manager 降级）")
-                self._set_restart_status("reload", "success")
-            else:
-                logger.error(f"🌐 插件重载失败: {err_msg}")
-                self._set_restart_status("reload", "failed", err_msg)
-        except Exception as e:
-            logger.error(f"🌐 插件重载异常（所有方式均失败）: {e}", exc_info=True)
-            self._set_restart_status("reload", "failed", str(e))
-
-    def _create_deferred_restart_task(self):
-        """创建延迟 AstrBot 重启任务（确保 HTTP 响应先发出）"""
-        host = self.plugin.host
-        port = self.plugin.port
-        dbc = dict(self.plugin.dbc)
-
-        self._reset_restart_status()
-        self._set_restart_status("restart", "pending")
-
-        task = asyncio.ensure_future(self._do_deferred_restart(host, port, dbc))
-        self._deferred_tasks = getattr(self, "_deferred_tasks", set())
-        self._deferred_tasks.add(task)
-        task.add_done_callback(self._deferred_tasks.discard)
-
-    async def _do_deferred_restart(self, host, port, dbc):
-        """延迟执行的 AstrBot 重启
-
-        桌面端兼容：桌面端进程由 Tauri 托管，HTTP API 触发的 os.execv() 重启
-        在 Windows 上实际是新建进程+退出当前，可能导致 Tauri 丢失子进程跟踪。
-        """
-        await asyncio.sleep(1.0)  # 等待 HTTP 响应完全发出
-
-        self._set_restart_status("restart", "in_progress")
-
-        is_desktop = getattr(self.plugin, "is_desktop_mode", False)
-        if is_desktop:
-            logger.warning(
-                "🖥️ [桌面端] 通过 Web 面板触发重启。桌面端进程由 Tauri 托管，"
-                "如重启后无响应，请通过桌面端托盘菜单手动重启后端。"
-            )
-        try:
-            import aiohttp as _aiohttp
-
-            async with _aiohttp.ClientSession() as session:
-                # JWT 优先：通过 jwt_secret 直接签发 token
-                token = None
-                try:
-                    token = self._generate_jwt_token_from_dbc(dbc)
-                except Exception as jwt_e:
-                    logger.warning(
-                        f"jwt_secret 生成 token 失败（重启）: {jwt_e}，尝试密码登录..."
-                    )
-
-                if not token:
-                    # 降级：密码登录（旧版 AstrBot v3）
-                    login_url = f"http://{host}:{port}/api/auth/login"
-                    async with session.post(
-                        login_url,
-                        json={"username": dbc["username"], "password": dbc["password"]},
-                    ) as resp:
-                        data = await resp.json()
-                        token = (
-                            data.get("data", {}).get("token")
-                            if isinstance(data, dict)
-                            else None
-                        )
-                        if not token:
-                            raise RuntimeError(f"登录响应格式错误: {data}")
-
-                restart_url = f"http://{host}:{port}/api/stat/restart-core"
-                async with session.post(
-                    restart_url,
-                    headers={"Authorization": f"Bearer {token}"},
-                ) as resp:
-                    if resp.status == 200:
-                        logger.info("🌐 AstrBot 重启请求已发送")
-                        self._set_restart_status("restart", "success")
-                    else:
-                        raise RuntimeError(f"HTTP {resp.status}")
-        except Exception as e:
-            logger.warning(f"🌐 通过仪表盘 API 重启失败: {e}，尝试降级...")
-            self._set_restart_status("restart", "failed", str(e))
-            try:
-                await self.plugin.restart_core()
-            except Exception as e2:
-                logger.error(f"🌐 AstrBot 重启异常: {e2}", exc_info=True)
+            self.auth_mgr.mark_web_initiated_reload()
+            await self.plugin.reload_chat_plus()
+            self._set_restart_status("reload", "success")
+        except Exception as exc:
+            self._set_restart_status("reload", "failed", str(exc))
+            logger.error(f"Chat Plus 重载失败，请从 AstrBot 管理端检查插件（{type(exc).__name__}）")
 
     # ==================== 数据 Handler ====================
 
@@ -2342,12 +2833,15 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
                 canonical.add(key)
             elif cid not in cid_map:
                 # 防御性检查：跳过无效的纯 chat_id
-                if not cid or not _SAFE_SESSION_RE.match(cid):
+                if not cid or not _SAFE_SESSION_RE.fullmatch(cid):
                     logger.debug(f"🌐 跳过无效的孤立会话 key: {cid!r}")
                     continue
                 canonical.add(cid)
 
-        return web.json_response({"ok": True, "sessions": sorted(canonical)})
+        return web.json_response({
+            "ok": True, "sessions": sorted(canonical),
+            "labels": {key: self._session_label(key) for key in canonical},
+        })
 
     def _find_in_dict_by_chat_id(self, d: dict, session: str):
         """在 dict 中查找 session，先精确匹配，再按 chat_id 规范化匹配。"""
@@ -2362,7 +2856,7 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
     async def _handle_data_attention(self, request: web.Request):
         """获取会话注意力数据"""
         session = request.match_info["session"]
-        if not session or not _SAFE_SESSION_RE.match(session):
+        if not session or not _SAFE_SESSION_RE.fullmatch(session):
             return web.json_response({"ok": False, "msg": "无效的会话名称"}, status=400)
         _sn = self._safe_num
         attention_map = self._safe_get_attention_map()
@@ -2397,7 +2891,7 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
     async def _handle_data_mood(self, request: web.Request):
         """获取会话情绪数据"""
         session = request.match_info["session"]
-        if not session or not _SAFE_SESSION_RE.match(session):
+        if not session or not _SAFE_SESSION_RE.fullmatch(session):
             return web.json_response({"ok": False, "msg": "无效的会话名称"}, status=400)
         mood_data = {}
         if hasattr(self.plugin, "mood_tracker") and self.plugin.mood_tracker:
@@ -2417,21 +2911,17 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
     async def _handle_data_probability(self, request: web.Request):
         """获取会话当前概率状态"""
         session = request.match_info["session"]
-        if not session or not _SAFE_SESSION_RE.match(session):
+        if not session or not _SAFE_SESSION_RE.fullmatch(session):
             return web.json_response({"ok": False, "msg": "无效的会话名称"}, status=400)
         import time as _time
 
         prob_data = {
-            "initial_probability": self.plugin.config.get("initial_probability", 0.3),
-            "after_reply_probability": self.plugin.config.get(
-                "after_reply_probability", 0.8
-            ),
-            "probability_duration": self.plugin.config.get("probability_duration", 120),
-            "attention_mechanism_enabled": self.plugin.config.get(
-                "enable_attention_mechanism", False
-            ),
+            "initial_probability": self.plugin.initial_probability,
+            "after_reply_probability": self.plugin.after_reply_probability,
+            "probability_duration": self.plugin.probability_duration,
+            "attention_mechanism_enabled": self.plugin.enable_attention_mechanism,
             "mode": "attention"
-            if self.plugin.config.get("enable_attention_mechanism", False)
+            if self.plugin.enable_attention_mechanism
             else "traditional",
         }
 
@@ -2621,7 +3111,7 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
     async def _handle_session_detail(self, request: web.Request):
         """获取会话的完整运行时数据"""
         session = request.match_info["session"]
-        if not session or not _SAFE_SESSION_RE.match(session):
+        if not session or not _SAFE_SESSION_RE.fullmatch(session):
             return web.json_response({"ok": False, "msg": "无效的会话名称"}, status=400)
 
         try:
@@ -2629,7 +3119,7 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
         except Exception as e:
             logger.error(f"🌐 获取会话详情 [{session}] 失败: {e}", exc_info=True)
             return web.json_response(
-                {"ok": False, "msg": f"获取会话数据时发生内部错误: {e}"},
+                {"ok": False, "msg": "获取会话数据时发生内部错误，请查看服务器日志"},
                 status=500,
             )
 
@@ -2700,19 +3190,15 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
         try:
             prob_data = {
                 "initial_probability": _sn(
-                    self.plugin.config.get("initial_probability", 0.3)
+                    self.plugin.initial_probability
                 ),
                 "after_reply_probability": _sn(
-                    self.plugin.config.get("after_reply_probability", 0.8)
+                    self.plugin.after_reply_probability
                 ),
-                "probability_duration": self.plugin.config.get(
-                    "probability_duration", 120
-                ),
-                "attention_mechanism_enabled": self.plugin.config.get(
-                    "enable_attention_mechanism", False
-                ),
+                "probability_duration": self.plugin.probability_duration,
+                "attention_mechanism_enabled": self.plugin.enable_attention_mechanism,
                 "mode": "attention"
-                if self.plugin.config.get("enable_attention_mechanism", False)
+                if self.plugin.enable_attention_mechanism
                 else "traditional",
             }
             try:
@@ -2996,6 +3482,10 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
     def _clear_session_data(self, session: str) -> list:
         """清理指定会话的运行态数据，返回已清理的模块列表"""
         cleared = []
+        session_ok, session_msg = self._require_known_session(session)
+        if not session_ok:
+            logger.warning(f"🌐 拒绝清理未知或无效会话运行态: {session_msg}")
+            return cleared
         session_key, chat_id = self._normalize_session_scope(session)
 
         # 清除注意力数据
@@ -3194,7 +3684,7 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
         for cid in plain_runtime_cids:
             if cid not in cid_map and cid not in sessions:
                 # 防御性检查：跳过无效的 chat_id
-                if not cid or not cid.strip() or not _SAFE_SESSION_RE.match(cid):
+                if not cid or not cid.strip() or not _SAFE_SESSION_RE.fullmatch(cid):
                     logger.debug(f"🌐 跳过无效的孤立运行时会话 key: {cid!r}")
                     continue
                 sessions[cid] = {
@@ -3262,10 +3752,14 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
                     )
 
                 try:
+                    if not self._get_path_under_root(chat_dir, rel.as_posix()):
+                        continue
                     stat = f.stat()
-                    with open(f, "r", encoding="utf-8") as fh:
+                    with open(f, "r", encoding="utf-8-sig") as fh:
                         data = json.load(fh)
-                    msg_count = len(data) if isinstance(data, list) else 0
+                    if not isinstance(data, list):
+                        raise ValueError("未知历史格式")
+                    msg_count = len(data)
                     sessions[target_key].update(
                         {
                             "message_count": msg_count,
@@ -3283,6 +3777,13 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
                         }
                     )
 
+        for key, info in sessions.items():
+            info["label"] = self._session_label(key)
+            info["can_clean"] = bool(
+                info.get("has_file") and not info.get("has_runtime_data")
+                and not info.get("message_count") and not info.get("error")
+                and raw_id(self._extract_chat_id(key)) != self._extract_chat_id(key)
+            )
         return web.json_response({"ok": True, "sessions": sessions})
 
     async def _handle_clean_ghost_sessions(self, request: web.Request):
@@ -3312,7 +3813,8 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
             else:
                 continue
             # 只删除确实没有运行时状态的孤立文件
-            if chat_id not in in_memory_cids:
+            # 重启后缺少内存状态并不能说明文件无效。保留所有旧记录和非空历史。
+            if chat_id not in in_memory_cids and raw_id(chat_id) != chat_id:
                 # 安全检查：确保文件在 chat_history 目录内
                 rel_str = rel.as_posix()
                 resolved = self._get_path_under_root(chat_dir, rel_str)
@@ -3325,6 +3827,8 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
                     skipped_path_fail += 1
                     continue
                 try:
+                    if json.loads(resolved.read_text(encoding="utf-8-sig")) != []:
+                        continue
                     resolved.unlink()
                     deleted += 1
                     logger.info(f"🌐 已清理孤立会话文件: {rel_str}")
@@ -3339,7 +3843,7 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
             f"in_memory_cids={sorted(in_memory_cids)[:20]}"
         )
         return web.json_response(
-            {"ok": True, "msg": f"已清理 {deleted} 个孤立会话文件"}
+            {"ok": True, "msg": f"已清理 {deleted} 个空会话文件，保留旧版和非空记录"}
         )
 
     async def _handle_session_reset(self, request: web.Request):
@@ -3352,7 +3856,6 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
         cleared = self._clear_session_data(session)
 
         # 触发插件重载（使内存状态清理完全生效）
-        self.auth_mgr.mark_web_initiated_reload()
         self._create_deferred_reload_task()
 
         return web.json_response(
@@ -3379,16 +3882,14 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
         当 session 为纯 chat_id 时，会搜索子目录定位文件。
         """
-        if not session or not _SAFE_SESSION_RE.match(session):
+        if not session or not _SAFE_SESSION_RE.fullmatch(session):
             return None
-        safe_dir = (self.data_dir / "chat_history").resolve()
-
-        # 尝试解析 session 名为嵌套路径:
-        # aiocqhttp_group_123456789 → aiocqhttp/group/123456789.json
-        parts = session.split("_", 2)
+        safe_dir = self.data_dir / "chat_history"
+        if safe_dir.resolve() != safe_dir.absolute():
+            return None
+        platform, chat_type, chat_id = split_key(session)
         nested_path = None
-        if len(parts) >= 3:
-            platform, chat_type, chat_id = parts[0], parts[1], parts[2]
+        if platform:
             nested_rel = f"{platform}/{chat_type}/{chat_id}.json"
             nested_path = self._get_path_under_root(safe_dir, nested_rel)
             if nested_path is not None and nested_path.exists():
@@ -3401,26 +3902,20 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
         # 纯 chat_id 格式：搜索子目录定位文件
         # chat_id 已通过 _SAFE_SESSION_RE 校验，不含 .. 或 /
-        if len(parts) < 3 and safe_dir.exists():
-            for child in safe_dir.iterdir():
-                if not child.is_dir():
-                    continue
-                for sub in ("group", "private"):
-                    candidate = child / sub / f"{session}.json"
-                    try:
-                        candidate = candidate.resolve()
-                        if (
-                            self._is_path_within_root(safe_dir, candidate)
-                            and candidate.exists()
-                        ):
-                            return candidate
-                    except Exception:
-                        continue
-            # 纯 chat_id 无已有文件：不返回路径，防止在错误位置创建 flat 文件
-            # ContextManager 会在消息首次保存时创建正确的嵌套路径
-            return None
+        if not platform:
+            # 仅兼容能够唯一定位的旧版纯群号，避免误操作另一实例的记录。
+            matches = []
+            if safe_dir.is_dir():
+                for child in safe_dir.iterdir():
+                    if child.is_dir():
+                        for kind in ("group", "private"):
+                            candidate = self._get_path_under_root(
+                                safe_dir, f"{child.name}/{kind}/{session}.json"
+                            )
+                            if candidate is not None and candidate.is_file():
+                                matches.append(candidate)
+            return matches[0] if len(matches) == 1 else None
 
-        # 文件不存在时，优先返回嵌套路径（与 ContextManager 一致）
         if nested_path is not None:
             return nested_path
         return flat_path
@@ -3465,9 +3960,8 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
         if not session_ok:
             status = 400 if "无效" in session_msg else 404
             return web.json_response({"ok": False, "msg": session_msg}, status=status)
-        try:
-            body = await request.json()
-        except Exception:
+        body = await self._read_json_object(request)
+        if body is None:
             return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
 
         messages = body.get("messages")
@@ -3545,38 +4039,26 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
     async def _handle_cmd_reset(self, request: web.Request):
         """从 Web 端执行 gcp_reset（全局重置）"""
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        restart_mode = body.get("restart_mode", "reload")
+        body = await self._read_optional_json_object(request)
+        if body is None:
+            return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
+        if body.get("restart_mode", "reload") != "reload":
+            return web.json_response(
+                {"ok": False, "msg": "面板仅可重载本插件。如需重启平台，请在 AstrBot 管理端操作。"},
+                status=400,
+            )
 
         try:
             if hasattr(self.plugin, "_reset_plugin_data_and_reload"):
                 await self.plugin._reset_plugin_data_and_reload()
 
-            if restart_mode == "restart":
-                self._create_deferred_restart_task()
-                is_desktop = getattr(self.plugin, "is_desktop_mode", False)
-                msg = "插件已重置，AstrBot 重启中..."
-                if is_desktop:
-                    msg += "（桌面端：如重启后无响应，请通过托盘菜单手动重启）"
-                return web.json_response(
-                    {
-                        "ok": True,
-                        "msg": msg,
-                        "is_desktop": is_desktop,
-                    }
-                )
-            else:
-                self.auth_mgr.mark_web_initiated_reload()
-                self._create_deferred_reload_task()
-                return web.json_response(
-                    {
-                        "ok": True,
-                        "msg": "插件已重置，正在重载...",
-                    }
-                )
+            self._create_deferred_reload_task()
+            return web.json_response(
+                {
+                    "ok": True,
+                    "msg": "插件已重置，正在重载...",
+                }
+            )
         except Exception as e:
             logger.error(f"🌐 执行 gcp_reset 失败: {e}", exc_info=True)
             return web.json_response(
@@ -3584,63 +4066,46 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
             )
 
     async def _handle_cmd_reset_here(self, request: web.Request):
-        """从 Web 端执行 gcp_reset_here（指定会话重置）"""
-        try:
-            body = await request.json()
-        except Exception:
+        """从 Web 端执行 gcp_reset_here（指定会话重置），与命令行版本使用完全相同的清理逻辑。"""
+        body = await self._read_json_object(request)
+        if body is None:
             return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
 
-        session_id = body.get("session_id", "")
-        restart_mode = body.get("restart_mode", "reload")
+        session_id = self._clean_text(body.get("session_id", ""), 512)
+        if body.get("restart_mode", "reload") != "reload":
+            return web.json_response(
+                {"ok": False, "msg": "面板仅可重载本插件。如需重启平台，请在 AstrBot 管理端操作。"},
+                status=400,
+            )
         session_ok, session_msg = self._require_known_session(session_id)
         if not session_ok:
             status = 400 if "无效" in session_msg else 404
             return web.json_response({"ok": False, "msg": session_msg}, status=status)
 
         try:
-            cleared = self._clear_session_data(session_id)
-
-            # 提取 chat_id 并设置历史截止时间戳
-            try:
-                from ..utils.context_manager import ContextManager
-                import re
-
-                parts = re.split(r"[:_]", session_id)
-                chat_id = parts[-1] if len(parts) >= 3 else session_id
-                if chat_id:
-                    ContextManager.set_history_cutoff(chat_id)
-                    cleared.append("history_cutoff")
-                    logger.info(
-                        "🌐 [Web指令-会话重置] 已设置历史截止时间戳 chat_id=%s", chat_id
-                    )
-            except Exception as e:
-                logger.warning(f"🌐 设置历史截止点失败: {e}")
-
-            # 删除会话的聊天历史文件
-            history_path = self._get_chat_history_path(session_id)
-            if history_path is not None and history_path.exists():
-                history_path.unlink()
-                cleared.append("chat_history_file")
-
-            if restart_mode == "restart":
-                self._create_deferred_restart_task()
+            # 解析 session_id 提取 platform_name / chat_type / chat_id
+            # session_id 格式: aiocqhttp_group_123456789 或 aiocqhttp_private_123456
+            platform_name, chat_type, chat_id = split_key(session_id)
+            is_private = chat_type == "private"
+            if not platform_name:
                 return web.json_response(
-                    {
-                        "ok": True,
-                        "msg": f"会话 {session_id} 已重置，AstrBot 重启中...",
-                        "cleared": cleared,
-                    }
+                    {"ok": False, "msg": f"无法解析会话标识: {session_id}"}, status=400
                 )
-            else:
-                self.auth_mgr.mark_web_initiated_reload()
-                self._create_deferred_reload_task()
-                return web.json_response(
-                    {
-                        "ok": True,
-                        "msg": f"会话 {session_id} 已重置，插件重载中...",
-                        "cleared": cleared,
-                    }
-                )
+
+            # 调用插件的统一清理方法（与命令行 gcp_reset_here 完全一致）
+            await self.plugin._reset_session_data(
+                platform_name=platform_name,
+                is_private=is_private,
+                chat_id=chat_id,
+            )
+
+            self._create_deferred_reload_task()
+            return web.json_response(
+                {
+                    "ok": True,
+                    "msg": f"会话 {session_id} 已重置，插件重载中...",
+                }
+            )
         except Exception as e:
             logger.error(f"🌐 执行 gcp_reset_here 失败: {e}", exc_info=True)
             return web.json_response(
@@ -3649,53 +4114,46 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
     async def _handle_cmd_clear_image_cache(self, request: web.Request):
         """从 Web 端执行 gcp_clear_image_cache"""
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        restart_mode = body.get("restart_mode", "reload")
+        body = await self._read_optional_json_object(request)
+        if body is None:
+            return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
+        if body.get("restart_mode", "reload") != "reload":
+            return web.json_response(
+                {"ok": False, "msg": "面板仅可重载本插件。如需重启平台，请在 AstrBot 管理端操作。"},
+                status=400,
+            )
 
         try:
             count = 0
+            cache_clear_ok = True
             if (
                 hasattr(self.plugin, "image_description_cache")
                 and self.plugin.image_description_cache
             ):
                 stats = self.plugin.image_description_cache.get_stats()
                 count = stats.get("entry_count", 0)
-                self.plugin.image_description_cache.clear()
+                cache_clear_ok = self.plugin.image_description_cache.clear()
 
             cleared_file = self._clear_image_cache_storage()
+            if not cache_clear_ok and not cleared_file:
+                return web.json_response(
+                    {"ok": False, "msg": "清除缓存失败，请查看日志"}, status=500
+                )
             if not count and cleared_file:
                 count = -1
 
-            if restart_mode == "restart":
-                self._create_deferred_restart_task()
-                msg = (
-                    f"已清除 {count} 条缓存，AstrBot 重启中..."
-                    if count >= 0
-                    else "图片缓存已清除，AstrBot 重启中..."
-                )
-                return web.json_response(
-                    {
-                        "ok": True,
-                        "msg": msg,
-                    }
-                )
-            else:
-                self.auth_mgr.mark_web_initiated_reload()
-                self._create_deferred_reload_task()
-                msg = (
-                    f"已清除 {count} 条缓存，插件重载中..."
-                    if count >= 0
-                    else "图片缓存已清除，插件重载中..."
-                )
-                return web.json_response(
-                    {
-                        "ok": True,
-                        "msg": msg,
-                    }
-                )
+            self._create_deferred_reload_task()
+            msg = (
+                f"已清除 {count} 条缓存，插件重载中..."
+                if count >= 0
+                else "图片缓存已清除，插件重载中..."
+            )
+            return web.json_response(
+                {
+                    "ok": True,
+                    "msg": msg,
+                }
+            )
         except Exception as e:
             logger.error(f"🌐 执行 clear_image_cache 失败: {e}", exc_info=True)
             return web.json_response(
@@ -3710,8 +4168,8 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
     async def _handle_access_log(self, request: web.Request):
         """获取访问日志"""
-        page = int(request.query.get("page", 1))
-        size = int(request.query.get("size", 50))
+        page = self._parse_int_query(request, "page", 1, 1, 100000)
+        size = self._parse_int_query(request, "size", 50, 1, 200)
         logs, total = self.security.get_access_logs(page, size)
         return web.json_response(
             {
@@ -3729,16 +4187,13 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
     async def _handle_ban_ip(self, request: web.Request):
         """封禁 IP"""
-        try:
-            body = await request.json()
-        except Exception:
+        body = await self._read_json_object(request)
+        if body is None:
             return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
 
-        ip = body.get("ip", "")
+        ip = self._clean_text(body.get("ip", ""), 128)
         duration = body.get("duration")  # None=永久, 数字=秒
-        reason = body.get("reason", "手动封禁")
-        if len(reason) > 128:
-            reason = reason[:128]
+        reason = self._clean_text(body.get("reason", "手动封禁"), 128) or "手动封禁"
 
         success, msg = self.security.ban_ip(ip, reason, duration)
         if success:
@@ -3747,14 +4202,16 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
     async def _handle_unban_ip(self, request: web.Request):
         """解封 IP"""
-        try:
-            body = await request.json()
-        except Exception:
+        body = await self._read_json_object(request)
+        if body is None:
             return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
 
-        ip = body.get("ip", "")
+        ip = self._clean_text(body.get("ip", ""), 128)
         if not ip:
             return web.json_response({"ok": False, "msg": "请指定 IP"}, status=400)
+        ip = SecurityManager._normalize_ip(ip)
+        if not SecurityManager._is_valid_ip(ip):
+            return web.json_response({"ok": False, "msg": "无效的 IP 地址"}, status=400)
 
         self.security.unban_ip(ip)
         logger.info(f"🔓 IP {ip} 已被解封")
@@ -3762,24 +4219,24 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
     async def _handle_update_ban_note(self, request: web.Request):
         """更新封禁备注"""
-        try:
-            body = await request.json()
-        except Exception:
+        body = await self._read_json_object(request)
+        if body is None:
             return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
 
-        ip = body.get("ip", "")
-        reason = body.get("reason", "")
+        ip = self._clean_text(body.get("ip", ""), 128)
+        reason = self._clean_text(body.get("reason", ""), 128)
         if not ip:
             return web.json_response({"ok": False, "msg": "请指定 IP"}, status=400)
 
+        ip = SecurityManager._normalize_ip(ip)
+        if not SecurityManager._is_valid_ip(ip):
+            return web.json_response({"ok": False, "msg": "无效的 IP 地址"}, status=400)
         ban = self.security.ban_map.get(ip)
         if ban is None:
             return web.json_response(
                 {"ok": False, "msg": f"IP {ip} 不在封禁列表中"}, status=404
             )
 
-        if len(reason) > 128:
-            reason = reason[:128]
         ban.reason = reason
         self.security._save_bans()
         return web.json_response({"ok": True, "msg": "备注已更新"})
@@ -3798,69 +4255,22 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
     async def _handle_put_ip_config(self, request: web.Request):
         """更新 IP 访问控制配置（实时生效 + 写入配置文件）"""
-        try:
-            body = await request.json()
-        except Exception:
+        body = await self._read_json_object(request)
+        if body is None:
             return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
 
-        ip_mode = body.get("ip_mode")
-        ip_list = body.get("ip_list")
-
-        # 受保护 IP 不允许通过 Web 端修改，是底线安全配置
-        # 只能通过 AstrBot 传统配置界面修改，防止 Web 面板被攻破后攻击者篡改
-        if "protected_ips" in body:
-            return web.json_response(
-                {
-                    "ok": False,
-                    "msg": "受保护 IP 名单不可通过 Web 面板修改，请使用 AstrBot 传统配置界面",
-                },
-                status=403,
-            )
-
-        # IP 绑定校验同为安全敏感配置，不允许通过 Web 端修改
-        if "ip_bind_check" in body:
-            return web.json_response(
-                {
-                    "ok": False,
-                    "msg": "IP 绑定校验配置不可通过 Web 面板修改，请使用 AstrBot 传统配置界面",
-                },
-                status=403,
-            )
-
-        # 校验 ip_mode
-        valid_modes = {"disabled", "whitelist", "blacklist"}
-        if ip_mode is not None and ip_mode not in valid_modes:
-            return web.json_response(
-                {"ok": False, "msg": f"ip_mode 必须是 {valid_modes} 之一"},
-                status=400,
-            )
-
-        # 校验列表类型
-        if ip_list is not None and not isinstance(ip_list, list):
-            return web.json_response(
-                {"ok": False, "msg": "ip_list 必须是数组"}, status=400
-            )
-
-        # 读取当前配置文件并更新（不触碰 protected_ips）
-        file_config = self._read_config_file()
-        if ip_mode is not None:
-            file_config["web_panel_ip_mode"] = ip_mode
-        if ip_list is not None:
-            file_config["web_panel_ip_list"] = ip_list
-
-        if not self._write_config_file(file_config):
-            return web.json_response(
-                {"ok": False, "msg": "写入配置文件失败"}, status=500
-            )
-
-        # 注意：IP 黑白名单配置需重启插件生效（与传统配置项行为统一）
-        # 前端在调用此接口后应提示用户重启，或直接调用 /api/config/reload 触发重启
-        logger.info("🔒 IP 访问控制配置已写入文件（需重启插件生效）")
+        if set(body) - {"ip_mode", "ip_list"}:
+            return web.json_response({"ok": False, "msg": "该接口只能修改 IP 访问模式和名单"}, status=403)
+        if not body:
+            return web.json_response({"ok": False, "msg": "无更新内容"}, status=400)
+        error = self._apply_config_updates({f"web_panel_{k}": v for k, v in body.items()})
+        if error is not None:
+            return error
 
         return web.json_response(
             {
                 "ok": True,
-                "msg": "IP 访问控制配置已保存，重启插件后生效",
+                "msg": "IP 访问控制配置已保存并实时生效",
             }
         )
 
@@ -3870,7 +4280,10 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
     _SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9_\-!./]+$")
 
     # 敏感文件：禁止在 Web 端读取、编辑、删除
-    _SENSITIVE_FILES = {"auth.json", "jwt_secret.json", "sessions.json", "bans.json"}
+    _SENSITIVE_FILES = {
+        "auth.json", "jwt_secret.json", "sessions.json", "bans.json",
+        "initial_password.txt", ".env", "astrbot_plugin_group_chat_plus_config.json",
+    }
 
     _PROTECTED_PATTERNS = ("access_log",)
     _TEXT_FILE_SUFFIXES = {
@@ -3886,7 +4299,6 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
         ".conf",
         ".toml",
         ".csv",
-        ".env",
     }
 
     def _validate_file_path(self, rel_path: str) -> Path | None:
@@ -3901,28 +4313,15 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
     def _is_protected_file(self, filename: str) -> bool:
         """检查文件名是否属于受保护的敏感文件（大小写不敏感，防止 NTFS 大小写绕过）"""
         lower = filename.lower()
-        if lower in self._SENSITIVE_FILES:
+        if lower in self._SENSITIVE_FILES or lower.endswith((".env", ".key", ".pem")):
+            return True
+        if any(lower.startswith(f"{name}.") for name in self._SENSITIVE_FILES):
             return True
         return any(lower.startswith(p) for p in self._PROTECTED_PATTERNS)
 
     def _is_probably_text_file(self, target: Path) -> bool:
-        """判断文件是否适合在线文本查看/编辑"""
-        if target.suffix.lower() in self._TEXT_FILE_SUFFIXES:
-            return True
-        try:
-            with open(target, "rb") as f:
-                chunk = f.read(4096)
-        except Exception:
-            return False
-        if not chunk:
-            return True
-        if b"\x00" in chunk:
-            return False
-        try:
-            chunk.decode("utf-8")
-            return True
-        except UnicodeDecodeError:
-            return False
+        """只允许编辑已知数据格式，不将任意能解码为 UTF-8 的文件视为可编辑。"""
+        return target.suffix.lower() in self._TEXT_FILE_SUFFIXES
 
     def _build_file_capabilities(self, target: Path) -> dict:
         """根据文件类型和保护规则生成前端可用能力（含符号链接绕过防护）"""
@@ -3967,11 +4366,16 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
                     continue
                 # 跳过 __pycache__ 等
                 rel = item.relative_to(data_dir)
-                if any(p.startswith("__") for p in rel.parts):
+                if any(p.startswith("__") for p in rel.parts) or not self._validate_file_path(rel.as_posix()):
+                    continue
+                if not self._is_path_within_root(data_dir, item):
+                    logger.warning(f"🌐 跳过越界符号链接文件: {rel}")
                     continue
                 try:
                     stat = item.stat()
                     capabilities = self._build_file_capabilities(item)
+                    if capabilities["protected"]:
+                        continue
                     files.append(
                         {
                             "path": str(rel).replace("\\", "/"),
@@ -4056,13 +4460,19 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
 
     async def _handle_file_save(self, request: web.Request):
         """保存文件内容"""
-        try:
-            body = await request.json()
-        except Exception:
+        body = await self._read_json_object(request)
+        if body is None:
             return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
 
         rel_path = body.get("path", "")
         content = body.get("content", "")
+        if not isinstance(rel_path, str) or not isinstance(content, str):
+            return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
+        if len(content.encode("utf-8")) > 5 * 1024 * 1024:
+            return web.json_response(
+                {"ok": False, "msg": "文件过大（超过 5MB），不允许在线保存"},
+                status=413,
+            )
         target = self._validate_file_path(rel_path)
 
         if target is None:
@@ -4089,18 +4499,17 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
         if capabilities["is_json"]:
             try:
                 parsed = json.loads(content)
-            except json.JSONDecodeError as e:
+            except (ValueError, RecursionError) as e:
                 return web.json_response(
                     {"ok": False, "msg": f"JSON 格式错误: {e}"}, status=400
                 )
 
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            with open(target, "w", encoding="utf-8") as f:
-                if capabilities["is_json"]:
-                    json.dump(parsed, f, ensure_ascii=False, indent=2)
-                else:
-                    f.write(content)
+            if capabilities["is_json"]:
+                save_json(target, parsed)
+            else:
+                atomic_write(target, content)
             logger.info(f"🌐 文件已保存: {rel_path}")
             return web.json_response(
                 {
@@ -4109,18 +4518,21 @@ h1{{color:#ff6b6b;}}p{{color:#a0a0b8;line-height:1.8;}}
                     **capabilities,
                 }
             )
+        except (ValueError, RecursionError):
+            return web.json_response({"ok": False, "msg": "文件内容无效"}, status=400)
         except Exception as e:
-            logger.error(f"🌐 保存文件失败 [{rel_path}]: {e}", exc_info=True)
+            logger.error(f"🌐 保存文件失败 [{rel_path}]: {type(e).__name__}")
             return web.json_response({"ok": False, "msg": "保存文件失败"}, status=500)
 
     async def _handle_file_delete(self, request: web.Request):
         """删除文件"""
-        try:
-            body = await request.json()
-        except Exception:
+        body = await self._read_json_object(request)
+        if body is None:
             return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
 
         rel_path = body.get("path", "")
+        if not isinstance(rel_path, str):
+            return web.json_response({"ok": False, "msg": "无效请求"}, status=400)
         target = self._validate_file_path(rel_path)
 
         if target is None:

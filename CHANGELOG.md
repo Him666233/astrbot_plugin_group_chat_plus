@@ -1,12 +1,167 @@
-## 📝 更新日志
+# Chat Plus 更新日志
 
-### V1.2.4 (2026-11-23)
+> 自 V1.2.4 起，Chat Plus 1.0 系列进入维护阶段。后续更新仅限于缺陷修复、安全维护和平台适配，不再新增功能。2.0 重构版接替 1.0 成为主线版本。
 
-**按群覆盖读空气概率**
+## V1.2.4
 
-- 新增配置项 `group_probability_overrides`（JSON 字符串，默认 `{}`）。键为群号，值可包含 `initial_probability` 与 `after_reply_probability`；省略的字段回退全局配置。
-- 覆盖只在群聊生效。私聊即使用户 ID 与某个群号相同，也不命中覆盖表。
-- 非法 JSON 会被忽略并回退全局概率；超出 `[0, 1]` 的数值会被钳制。单个字段无法转成数字时只跳过该字段。
+**AstrBot 最低版本由 4.11.0 提高到 4.30.5。** 标准版和桌面版均以实际运行的 AstrBot 后端版本为准。使用旧版后端时，请先升级 AstrBot，再更新插件。
+
+[升级前请检查](#升级前请检查) · [本次维护工作](#本次维护工作) · [社区致谢与问题来源](#社区致谢与问题来源) · [留给 2.0 评估的建议](#留给-20-评估的建议) · [历史版本](#历史版本)
+
+### 升级前请检查
+
+1. 备份插件配置和数据。原 `enabled_groups` 保留，新增的 `enabled_groups_mode` 默认使用白名单。两种模式的空名单都允许全部群聊。请先核对群号再切换模式，详见[生效范围示例](README.md#选择生效群聊)。
+2. **Web 默认关闭，新安装仅监听本机。** 已有自定义地址会保留。检查容器端口映射、地址族、反向代理和 IP 规则。IP 白名单留空会拒绝所有非受保护地址，必要时可从 AstrBot 配置恢复。启动时不再向外部服务查询公网 IP。
+3. 首次密码改从插件数据目录的 `web_data/initial_password.txt` 读取，改密后删除。可选二次验证默认关闭，只能在 AstrBot 传统插件配置中设置。验证器密钥不包含在 Web 下载的配置中，务必另行保管。操作步骤见[登录与恢复](README.md#web-登录与二次验证)。
+4. `gcp_reset`、`gcp_reset_here`、`gcp_clear_image_cache` 的执行者名单为空时，仅 AstrBot 管理员可以使用。填写名单后按所列 ID 授权。Web 保存后可单独重载本插件，平台重启请在 AstrBot 中执行。
+5. 按账号和会话隔离历史。多账号共用同一来源且旧记录缺少账号信息时，部分旧消息可能不再进入上下文。旧文件保留。重置会过滤早于截止时间的记录，平台数据库和外部长期记忆分别管理。
+6. 为在发送前检查完整输出，Chat Plus 接管的普通群回复会等本轮生成结束后交给平台处理，首段可能稍晚出现。平台分段发送、显式推理展示和其他会话的流式设置仍由平台管理。
+
+### 本次维护工作
+
+- **平台与入口**　按 4.30.5 实际插件加载、消息参数与事件钩子调整导入和注册。修复私信模块导入影响群聊、命令前空白导致重复响应等问题。私信仍未完成，保持关闭。
+- **生效群聊**　传统配置与 Web 共用同一份群聊名单，两端均可切换黑白名单。支持按群号或完整消息来源匹配。主消息、戳一戳和主动对话等入口共同检查总范围。重载时停止旧窗口和排队中的请求，防止继续按旧名单回复。
+- **多机器人与顺序**　区分平台实例、机器人和会话。消息去重使用原生消息 ID，保留用户有意重复的文本。按当前账号识别 @、戳一戳和群角色。同一会话的慢回复超时后不会被下一轮抢先发送，等候结束后刷新可读历史。
+- **历史与送达**　修复窗口缓存空值、时间和姓名重复标注、无时区 UTC 时间误读、重置后旧消息再次出现。只记录确认送出的回复，部分发送失败时按成功片段记录。保留没有回复的用户消息。
+- **图片与引用**　兼容平台图片描述、图转文和多模态直传。修复引用、窗口后续消息、第三方调整请求和嵌套合并转发漏图。仅在能核对来源时限量补查 OneBot 引用。分享卡片保留可读摘要，不带完整敏感链接。
+- **图片缓存**　改用图片文件内容识别同图，复用已经保存的描述。普通消息退回待转存缓存时去掉对应的临时路径，保留描述、文字和同批次有效附件。
+- **主动发言**　修复输出过滤改变历史正文、保存过滤漏掉自定义历史的问题。两套规则独立生效，默认配置不变。
+- **人格与模型**　按会话读取实际人格，沿用平台授予的工具、技能与子代理范围。区分明确不回复、空结果和格式错误，清理回复正文中的伪引用与思考标签，保留正常代码与消息组件。修复未回复衰减开关与实际执行不一致。
+- **Web 防护**　支持密码加动态口令，限制失败次数，阻止动态码重复使用。只读项由服务端校验，密钥不会回传。收紧代理信任、会话恢复、文件访问和配置落盘。插件重载使用平台提供的接口，不再自行签发平台管理凭据。
+
+### 标准版与桌面版兼容
+
+- **启动识别**　按 Desktop 4.30.5 的打包客户端和托管后端标记识别。普通部署使用自定义数据目录或隔离 Python 时不再误判。手动模式和本次实际标记分别显示，配置查看和导出不再沿用旧机器的检测路径。
+- **配置路径**　优先使用平台传入的配置路径。缺失时从平台配置目录按插件实际目录名查找，避免因工作目录改变而读写另一份配置。
+- **面板端口**　插件启动前核对平台管理页的实际地址与端口。可能冲突时让出管理端口，仅暂停 Chat Plus 面板，群聊照常工作。
+- **面板依赖**　启用面板需有可用的 Argon2，启用二次验证时还检查 PyOTP。旧 PBKDF2 密码在完整登录后升级。依赖或管理页端口检查失败时保留原凭据及待执行的重置请求。登录或改密遇到认证组件异常时返回 503，不累计为密码错误。
+
+桌面端继续从浏览器单独访问面板。升级或搬迁前请阅读[桌面端兼容说明](docs/DESKTOP_COMPATIBILITY.md)，尤其注意待执行的密码重置。
+
+### 上一正式版之后已有的内测改动
+
+按提交记录和本地行为归纳，合并了同一问题的多次迭代，省略回退、版本调整及无法从记录确认的内容。
+
+| 阶段 | 进入本版的相关行为 |
+| --- | --- |
+| 5 月 30 日至 6 月 4 日 | 改进截断匹配、缓存拼接、新旧群上下文读取、官方与自定义历史写入以及等待窗口去重。 |
+| 6 月 5 日至 7 日 | 调整身份和环境提示、群角色缓存、戳一戳名称、备用提供商、注意力衰减和多图处理。修正关键词与等待窗口联动，补齐缓存身份及媒体回退，缩小工具合并范围。 |
+| 6 月 9 日至 13 日 | 调整工具返回长度和技能提示，改进面板密码、IP、令牌、限流、代理、日志清理及错误页。增加 OneBot 嵌套转发逐段回退。 |
+| 6 月 17 日至 18 日 | 保留 Smart 吸收快照，隔离跨窗口展示和本组清理。处理忽略 @全体、窗口只缓存时仍触发平台默认回复的问题。 |
+
+### 社区致谢与问题来源
+
+感谢大家提交问题、整理日志、补充复现步骤和撰写方案。点击账号可以查看贡献者的 GitHub 主页，点击编号或评论可以回到原始讨论。
+
+我们根据社区反馈和 AstrBot 接口独立实现并验证了本版修复，未直接采用社区 PR 的代码或测试。[PR #5](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/5)、[PR #13](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/13)、[PR #44](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/44)、[PR #48](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/48) 已在此前合并，表中保留原作者署名。其余 PR 按实际涉及的场景列出，便于查阅方案与讨论。
+
+本地使用 AstrBot 4.30.5 的插件管理器、事件处理、SQLite 和本机 HTTP 服务验证了普通版和桌面版后端。模型和消息发送使用本地替身。真实 QQ 账号、桌面安装包和外部模型仍需实机验证。
+
+#### 启动、配置与群聊入口
+
+| 遇到的问题 | V1.2.4 的处理 | 反馈与贡献者 |
+| --- | --- | --- |
+| 关闭私信后，私信模块导入失败仍会阻止群聊插件加载 | 修正跨包导入和共享类型引用。已验证群聊可以正常加载及重载，私信仍请保持关闭。 | [@Gen307830](https://github.com/Gen307830) [#49](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/49) |
+| 加载插件时找不到 `AstrBotMessage` | 改用 AstrBot 公开的消息类型导入路径，验证了插件注册、加载和卸载。 | [@turtle-mato](https://github.com/turtle-mato) [#35](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/35) |
+| 处理指令或普通群消息时提示参数数量不符 | 消息回调兼容平台附加参数，两个入口均通过事件分发验证。 | [@WindRises000](https://github.com/WindRises000) [#38](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/38) |
+| 指令又被当作聊天，机器人回复两次 | 修复命令前有空白时漏过滤的问题，复验纯文本指令、带 @ 的指令和过滤开关。 | [@victical](https://github.com/victical) [#1](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/1)<br>[@Izayoi9](https://github.com/Izayoi9) [#17](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/17) |
+| 打开 Web、切换读空气模型或保存配置时报类型错误 | 兼容旧配置中残留的布尔型表情分区标题，复验保存和重载。原有群号继续有效。 | [@Hola-Gracias](https://github.com/Hola-Gracias) [#19](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/19)<br>[@shaoLian-LH](https://github.com/shaoLian-LH) [#22](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/22)<br>[@yiwuerxin](https://github.com/yiwuerxin) [#25](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/25)<br>补充与方案 [@RhoninSeiei](https://github.com/RhoninSeiei) [补充说明](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/22#issuecomment-4063022355)、[PR #23](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/23) |
+| 戳其他群员也会触发机器人 | 按当前机器人账号核对戳一戳的目标，复验不同处理模式。 | [@Hola-Gracias](https://github.com/Hola-Gracias) [#2](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/2) |
+| 注意力数值看似不变，关闭未回复衰减后仍可能衰减 | 修正未回复衰减开关的作用范围，核对回复、未回复和按时间衰减的结果。固定读数的原始环境仍待确认。 | [@BotVodka](https://github.com/BotVodka) [#24](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/24) |
+| 最大追踪用户数的版本提示位置有误 | 这是早期已合并的配置文案更正，保留原贡献者署名。 | 历史更正 [@Mxpea](https://github.com/Mxpea) [PR #13](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/13) |
+
+#### 多机器人、消息顺序与历史
+
+| 遇到的问题 | V1.2.4 的处理 | 反馈与贡献者 |
+| --- | --- | --- |
+| 同一群挂两个 OneBot 账号，后收到消息的账号误判为重复推送 | 按实例、机器人账号和完整会话区分消息。相同原生消息 ID 的重复投递只处理一次，用户主动重复发送的消息保留。 | [@nianli256](https://github.com/nianli256) [#57](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/57) |
+| 同类平台的多个实例都被当成第一个实例 | 区分适配器类型和平台实例 ID，按原始消息来源定位账号及会话。 | [@muqing-kg](https://github.com/muqing-kg) [#46](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/46) |
+| 明确 @ 某个机器人，仍进入普通概率判断 | 按当前机器人的账号核对 @ 目标，验证同群多账号分别被提及时的处理。 | [@X79HAO](https://github.com/X79HAO) [#66](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/66) |
+| 前一轮还在生成或打字，后一轮超时后抢先回复 | 同一账号和会话按顺序处理。等待超时的消息按缓存规则保留，后续轮次使用更新后的历史。不同会话仍能独立处理。 | [@X-Immortal](https://github.com/X-Immortal) [#74](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/74) |
+| 开启详细日志后，等待窗口的消息在第二阶段保存失败 | 处理空消息值，避免日志取长度时报错。已保存的消息不会在第二阶段重复写入。 | [@CompilError-bts](https://github.com/CompilError-bts) [#69](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/69)、[PR #70](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/70) |
+| 历史读回后出现两份时间或姓名，缺字段的消息被标成当前时间 | 识别已有时间及身份信息，保留原始姓名，不再为缺失字段补写虚假的时间或发言人。 | [@X-Immortal](https://github.com/X-Immortal) [#75](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/75) |
+| 平台历史在东八区偏移八小时，重置后新消息也被过滤 | 按 UTC 解析平台历史中未标时区的时间，再与重置时间比较。 | [@X-Immortal](https://github.com/X-Immortal) [#76](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/76) |
+| 本地历史已裁剪，日志里读取的历史条数仍然很多 | 分别核对本地存储上限和最终送给模型的上下文条数。平台读取的候选条数不等于实际发送条数。 | [@baianjo](https://github.com/baianjo) [#18](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/18) |
+| 重置后仍会读到不想保留的旧消息 | 按账号和会话过滤重置时间以前的记录，重载后依然有效。平台数据库和第三方长期记忆仍分别管理。 | [@sup817ch](https://github.com/sup817ch) [#42](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/42)、[补充说明](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/42#issuecomment-5086974192) |
+
+#### 图片、引用、合并转发与卡片
+
+| 遇到的问题 | V1.2.4 的处理 | 反馈与贡献者 |
+| --- | --- | --- |
+| 直接发图无法传给多模态模型 | 复验图片直传与图转文，区分历史中的图片占位和真正传入模型的附件。 | [@h4rm00n](https://github.com/h4rm00n) [#4](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/4)<br>历史合并 [@h4rm00n](https://github.com/h4rm00n) [PR #5](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/5) |
+| 图文混合历史含有列表时处理失败 | 复验混合图片和文字的历史记录，确认读取列表型内容时不会因列表不可哈希而中断。 | [@shaoLian-LH](https://github.com/shaoLian-LH) [#14](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/14) |
+| 引用纯图片时提示取不到内容，图文引用只剩文字 | 恢复群聊引用链中的图片，分别验证图转文和多模态直传。复验了两份历史 PR 涉及的群聊场景。 | [@pineapple880066](https://github.com/pineapple880066) [#43](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/43)、[PR #44](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/44)<br>[@cloneselfish-wq](https://github.com/cloneselfish-wq) [#47](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/47)、[PR #48](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/48)<br>旧版方案 [@MapleRecall](https://github.com/MapleRecall) [PR #40](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/40)<br>发布跟进 [@StuGRua](https://github.com/StuGRua) [#50](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/50) |
+| 引用里只剩消息 ID，没有附带图片 | 在能核对来源的 OneBot 会话中限量补查。无法确认来源时跳过补查，SnowLuma 实机表现仍需确认。 | 方案 [@YuuKi-Z](https://github.com/YuuKi-Z) [PR #52](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/52)<br>复现与复核 [@shangzhimingge](https://github.com/shangzhimingge) [补充说明](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/47#issuecomment-6586191809)、[复核建议](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/52#issuecomment-6703872733) |
+| 未触发回复的图片无法复用平台描述，直接发图与引用图片表现不同 | 兼容旧版图片描述缓存和新版 `group_chat_context`，区分已有描述与图片占位。核对了直发和引用两条路径。 | [@hmtime](https://github.com/hmtime) [#51](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/51)、[补充说明](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/51#issuecomment-6109170278)<br>[@wyattchen233-lang](https://github.com/wyattchen233-lang) [#65](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/65)<br>[@ghostlou1043](https://github.com/ghostlou1043) [#39](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/39)<br>兼容性讨论 [@ToruOlenyeva](https://github.com/ToruOlenyeva) [PR #79](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/79) |
+| 第三方插件只改写文字，原请求中的图片却消失 | 合并已有附件和后加的图片，保留原图并避免重复添加。 | [@sealpp](https://github.com/sealpp) [#54](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/54)、[PR #55](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/55) |
+| 先 @ 机器人发文字，再在等待窗口单独发图，模型只收到文字 | 把窗口内后续图片并入本轮请求，核对发送者、窗口归属和图片数量限制。 | [@apulsec](https://github.com/apulsec) [#60](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/60) |
+| 合并转发中的图片只剩文字占位 | 按转发节点保留图文对应关系，对嵌套转发逐段处理，继续遵守识图开关和数量限制。 | [@sealpp](https://github.com/sealpp) [#67](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/67)、[PR #68](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/68)<br>同类反馈 [@Saberafter](https://github.com/Saberafter) [PR #56](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/56) |
+| 引用 QQ 小程序或视频分享卡片时内容为空 | 从引用和转发中的 JSON 卡片提取可读摘要，避免带出原始载荷和敏感链接参数。 | [@shangzhimingge](https://github.com/shangzhimingge) [#59](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/59)、[PR #64](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/64) |
+
+#### 人格、记忆、工具与回复内容
+
+| 遇到的问题 | V1.2.4 的处理 | 反馈与贡献者 |
+| --- | --- | --- |
+| 为不同群绑定了人格，读空气或回复时仍使用默认人格 | 按当前会话读取实际生效的人格，核对普通回复、读空气和主动对话所用的人格。 | [@Sodapopper-pixel](https://github.com/Sodapopper-pixel) [#36](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/36)<br>场景建议 [@cruseth](https://github.com/cruseth) [#8](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/8) |
+| 切换人格后仍受上一段对话影响 | 分开处理人格选择与历史记录。切换人格不会自动清除历史，需要重新开始时可用 `gcp_reset_here` 重置当前会话的插件记录。 | [@down2heaven](https://github.com/down2heaven) [#6](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/6) |
+| LivingMemory v2 取不到人格 ID | 适配平台的人格查询返回值，核对传给记忆插件的人格 ID。未连接第三方记忆服务进行实机测试。 | [@theHandZhang](https://github.com/theHandZhang) [#29](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/29) |
+| 关闭发送者信息后，普通回复因 `sender_name` 未赋值而报错 | 复验隐藏发送者信息和缺少姓名的情况，确认消息仍可正常处理。 | [@Sodiumsss](https://github.com/Sodiumsss) [#11](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/11)<br>[@Yoruko-Sugar](https://github.com/Yoruko-Sugar) [#12](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/12) |
+| 主动对话缺少 `self_id` 时发生异常 | 复验主动对话对账号和目标群的确认，无法确定原账号时停止发送。 | [@OnlyblackTea](https://github.com/OnlyblackTea) [#26](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/26) |
+| 接管请求后内置工具消失，禁用的工具重新出现，或子代理无法调用 | 按平台注册状态、事件和人格权限筛选工具并去重，同时遵守子代理的委派条件。 | [@crt106](https://github.com/crt106) [#20](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/20)、[PR #21](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/21)<br>[@monbed](https://github.com/monbed) [#62](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/62) |
+| 群聊中无法调用已启用的技能 | 加载技能时同时检查当前会话允许使用的插件和人格授权。 | [@uuutt2023](https://github.com/uuutt2023) [#28](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/28) |
+| 读空气模型返回聊天正文，被记为明确拒绝回复 | 将明确拒答、空结果和格式错误分开记录。格式错误不会被当成同意回复。 | [@X-Immortal](https://github.com/X-Immortal) [#77](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/77) |
+| 回复前显示字面量 `<quote …/>` | 清理模型生成的伪引用，保留平台真实引用组件和正常代码。 | [@ranyao1993](https://github.com/ranyao1993) [#61](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/61) |
+| 模型的思考内容出现在回复或历史中 | 在发送前检查完整输出，过滤思考标记及其内容，按实际送达结果写入历史。 | [@TuKuai1109](https://github.com/TuKuai1109) [#27](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/27) |
+
+#### 需结合原环境确认的反馈
+
+| 反馈 | 已核对的范围与限制 | 反馈与贡献者 |
+| --- | --- | --- |
+| 旧安装包无法更新或从市场安装失败 | 验证了标准目录下的新装加载和配置迁移。没有复现当时的市场下载、解压和覆盖升级流程。 | [@alicia1030su](https://github.com/alicia1030su) [#15](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/15)<br>[@madoka-chann](https://github.com/madoka-chann) [#16](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/16)<br>跟报 [@ssttkkl](https://github.com/ssttkkl) [补充说明](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/16#issuecomment-4022402534) |
+| 调整回复概率后机器人仍发言过密 | 核对插件概率及频率限制。原反馈还涉及平台主动回复，部署时请检查两个入口是否同时启用。 | [@fhfzfy1231](https://github.com/fhfzfy1231) [#3](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/3) |
+| 白天被识别成夜间 | 复核了历史时间转换。主机时区、容器时间和模型对时间的判断仍需分别检查。 | [@Maichad233](https://github.com/Maichad233) [#30](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/30)<br>补充 [@KiWinger](https://github.com/KiWinger) [补充说明](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/30#issuecomment-5757435880) |
+| 群聊请求前缀变化后模型缓存命中率低 | 核对固定前缀与历史拼接顺序。实际命中率取决于模型服务，未引入讨论中的新窗口模式。 | [@arya142-qz](https://github.com/arya142-qz) [#78](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/78)<br>观测参考 [@dxhbcc](https://github.com/dxhbcc) [PR #58](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/58) |
+| 群聊回复没有附加表情包 | 核对插件钩子顺序。社区反馈在 `meme_manager` 中改用 `chat_and_plugin_llm` 后恢复，仍需按实际版本和配置确认。 | [@0012012moy](https://github.com/0012012moy) [#53](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/53)<br>配置反馈 [@IceCola97](https://github.com/IceCola97) [补充说明](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/53#issuecomment-6399942672) |
+| 运行一段时间后出现 JSON 请求错误 | 现有信息不足以确认插件侧根因，需结合当时的模型和网关响应排查。 | [@LumiDust](https://github.com/LumiDust) [#7](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/7) |
+| 模型不接受系统指令 | 原反馈提到调整网关后恢复。没有为特定模型或网关改写请求协议。 | [@unihon](https://github.com/unihon) [#9](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/9) |
+
+#### 主动发言与图片缓存
+
+感谢 [@kyo-zzz](https://github.com/kyo-zzz) 记录触发顺序、提供复现示例并提交两份处理建议。我们在本地维护版上分别核验，保留了用户原有的过滤选择和同批多图行为。
+
+| 反馈与贡献者 | 核验结果 | V1.2.4 的处理 |
+| --- | --- | --- |
+| [@kyo-zzz](https://github.com/kyo-zzz) [PR #80](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/80) 主动发言露出 `&&表情标签&&` | 主动对话直接投递，普通回复的表情插件可能不会处理标签。原有过滤规则能处理这类文字，但只开输出过滤会改变历史，只开保存过滤又会漏掉自定义历史。 | 发送和保存各自从原文应用规则。官方会话、自定义历史与重试提示使用保存过滤后的正文。保留默认规则，需要清理标签时可[自行配置](docs/CONFIG_REFERENCE.md#内容过滤)。 |
+| [@kyo-zzz](https://github.com/kyo-zzz) [PR #81](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/81) 引用新图时模型回答了之前的 GIF | 在本地维护版复现该消息顺序时，最终请求只带新图。进一步检查发现，已处理但未回复的图片可能在待转存正文中留下旧路径，同图换临时路径也会重复识别。 | 清除普通待转存消息中与本条附件匹配的路径标记，保留图片描述。开启描述缓存后按内容复用。原图直传、等待窗口和 Smart 批次内的有效图片继续保留。 |
+
+### 留给 2.0 评估的建议
+
+感谢大家花时间说明使用场景、比较不同做法，并提交设计和 PR。**以下新增功能和方案不会加入 1.0 系列，会在 2.0 重构版中逐项评估。** 列入评估不代表已经采纳或排期。
+
+部分讨论同时涉及故障和新功能。上文列出 1.0 已处理的部分，下表只列进一步的建议。
+
+| 方向 | 建议内容 | 提出者与原帖 |
+| --- | --- | --- |
+| 连续对话与临时插话 | 结合上一轮对话判断群友是否在追问，区分顺着话题接话和主动插话。 | [@X-Immortal](https://github.com/X-Immortal) [#73](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/73) |
+| 读空气的输入与输出 | 将历史、状态和判断指令分开组织，评估结构化的判断结果。1.0 仅修正结果分类和日志。 | [@X-Immortal](https://github.com/X-Immortal) [#77](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/77) |
+| 按群或人格配置关键词 | 不同群聊或人格可以使用各自的触发词，减少不同场景互相干扰。 | [@oheheda](https://github.com/oheheda) [#63](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/63) |
+| 按群设置回复概率 | 分别配置每个群的初始回复概率和回复后的概率。1.0 的群聊黑白名单只决定插件是否在该群生效。 | [@ruan-cat](https://github.com/ruan-cat) [PR #71](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/71) |
+| 按群控制回复密度 | 单独选择哪些群应用回复密度限制，同时保留插件的其他群聊能力。 | [@fanfan8899333-bit](https://github.com/fanfan8899333-bit) [#34](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/34) |
+| 被 @ 后仍可判断是否回复 | 增加可选设置，让被 @ 的消息也交给读空气模型判断，减少连续点名时的重复响应。 | [@Sihnbaobao](https://github.com/Sihnbaobao) [#37](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/37) |
+| 引用机器人时直接触发 | 允许引用机器人自己的消息时直接触发回复，引用其他成员仍按普通消息处理。 | [@MapleRecall](https://github.com/MapleRecall) [PR #41](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/41) |
+| 让模型主动放弃发送或指定提及对象 | 评估用控制标记表达本轮不发送，或把模型指定的提及对象转换为平台消息组件。 | [@cxk1993](https://github.com/cxk1993) [PR #45](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/45) |
+| 好感度变化 | 通过自定义判断、增长条件和随时间衰减来控制好感度变化。 | [@yiwuerxin](https://github.com/yiwuerxin) [#10](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/10) |
+| 人格与长期记忆 | 进一步协调会话人格、提示词拼接和长期记忆读写，减少不同群之间的干扰。 | [@cruseth](https://github.com/cruseth) [#8](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/8) |
+| 选择历史来源 | 允许单独选择是否将平台保存的历史纳入模型上下文。1.0 的重置时间过滤继续保留。 | [@sup817ch](https://github.com/sup817ch) [#42](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/42) |
+| 稳定历史窗口 | 评估按固定区块移动历史窗口，减少相邻请求的前缀变化，结合实际缓存命中率验证效果。 | [@arya142-qz](https://github.com/arya142-qz) [#78](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/78)<br>[@dxhbcc](https://github.com/dxhbcc) [PR #58](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/58) |
+| 对话模型触发限流后的切换 | 主对话模型遇到 HTTP 429 时，按用户配置选择可用的备用模型。 | [@W-yi-X](https://github.com/W-yi-X) [#32](https://github.com/Him666233/astrbot_plugin_group_chat_plus/issues/32) |
+| 识图失败后的原图回退 | 独立识图服务超时或报错时，可选择将原图交给支持多模态的主模型。1.0 已适配平台图片描述的读取。 | [@ToruOlenyeva](https://github.com/ToruOlenyeva) [PR #79](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/79) |
+| 转发图片识别任务复用 | 多次追问同一条带图转发时，复用正在进行的识别任务和已取得的结果，减少重复调用。 | [@Saberafter](https://github.com/Saberafter) [PR #56](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/56) |
+| 受控嵌入 Web 面板 | 评估在受信任的管理界面内嵌入面板，同时保留登录和访问限制。1.0 仍使用独立浏览器入口。 | [@EterUltimate](https://github.com/EterUltimate) [PR #33](https://github.com/Him666233/astrbot_plugin_group_chat_plus/pull/33) |
+
+## 历史版本
+
+以下保留各版本发布时的说明。涉及登录、权限、网络、配置默认值及平台兼容性时，请以当前 [README](README.md) 和[配置参考](docs/CONFIG_REFERENCE.md) 为准。
 
 ### V1.2.3.hotfix.2 (2026-05-29)
 
@@ -423,7 +578,7 @@
 - **主动对话AI判断** — 在主动发言前增加一层AI判断，分析当前群聊气氛是否适合打招呼，减少不合时宜的主动发言
 - **忽略@全体成员** — 新增 `enable_ignore_at_all` 独立开关，避免群公告/管理通知等@all消息触发AI
 - **历史截止时间戳** — 执行 `gcp_reset` 或 `gcp_reset_here` 后，在 `history_cutoff.json` 记录当前时间作为截止点；从 `platform_message_history` 读取历史时自动过滤截止点之前的消息。这解决了 AstrBot 平台 `/reset` 指令只清 `conversations` 表、不清 `platform_message_history` 表导致的旧消息残留问题——执行插件清除指令后，旧历史虽然仍存在于数据库，但对 AI 来说等同于已清除
-- **多工具调用兼容** — AI 在单次推理中调用多个工具或发生多轮工具调用时，按实际执行顺序将 AI 中间文本与工具调用记录（调用名称+参数+返回值）交错保存到对话历史；兼容 ToolCall 对象和 dict 两种格式，支持无最终文本输出时的兜底保存
+- **多工具调用兼容** — AI 在单次推理中调用多个工具或发生多轮工具调用时，按实际执行顺序将 AI 中间文本与工具调用记录（调用名称+参数+返回值）交错保存到对话历史；兼容 ToolCall 对象和 dict 两种格式，支持无最终文本输出时的兜底保存。工具调用参数和结果的保存长度可通过 `tool_call_max_args_length`（默认5000字符）和 `tool_call_max_result_length`（默认10000字符）配置，支持完全省略（0）、自定义截断（正数）、或完全不限制（-1）
 - **通用第三方提示词保留** — 重构第三方插件提示词保留机制，从关键词启发式过滤改为差分法（比较插件自身数据 vs. 当前请求实际内容），自动识别并保留所有其他插件注入到 system_prompt / contexts / prompt 的内容。新增平台 LTM 模式过滤、多级回退策略（空消息/纯图/纯@场景均有保护），以清晰边界标记（`[第三方插件片段]` / `[第三方插件注入上下文]`）确保 AI 不会混淆不同插件的信息，同时保持原始 system_prompt 顺序（prefix → persona → suffix）
 
 **🔧 兼容性**:

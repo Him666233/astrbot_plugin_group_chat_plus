@@ -232,5 +232,16 @@
         });
     })();
     </script>
+
+    <!-- 清除系统跳转标记 ?from=login，使后续刷新变为手动访问以触发 IP 校验 -->
+    <script>
+    (function() {
+        if (window.location.search.indexOf('from=login') !== -1) {
+            var url = new URL(window.location.href);
+            url.searchParams.delete('from');
+            history.replaceState(null, '', url.toString());
+        }
+    })();
+    </script>
 </body>
 </html>

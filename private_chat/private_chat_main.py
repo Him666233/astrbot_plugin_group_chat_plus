@@ -9,13 +9,13 @@
 5. 图片处理（支持多模态直传和图片转文字，含省钱缓存）
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 import asyncio
 from typing import Optional, List, Dict, Any
 
-from astrbot.api.all import *
+from ..compat_api.astrbot_api.astrbot_api_main import AstrMessageEvent, Context, Image
 from astrbot.api import logger
 
 # 私信专用图片处理器

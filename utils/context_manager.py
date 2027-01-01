@@ -10,19 +10,29 @@
 - 详细的保存日志便于调试
 
 作者: Him666233
-版本: V1.2.3.hotfix.2
+版本: V1.2.4
 """
 
 from typing import List, Dict, Any, Optional
 from pathlib import Path
-from astrbot.api.all import *
+from ..compat_api.astrbot_api.astrbot_api_main import (
+    AstrBotMessage, AstrMessageEvent, MessageMember, MessageType, logger,
+)
 from astrbot.api.message_components import Plain
 import asyncio
+import hashlib
 import json
 import re
 import time
 from datetime import datetime
+from . import history_record
+import inspect
+import math
+import secrets
+from threading import Lock
+from .session_scope import raw_id, source_id, state_id
 from ._session_guard import guard_session
+from .identity_prompt import IdentityPromptBuilder
 from .message_processor import MessageProcessor
 
 # 导入 MessageCleaner（延迟导入以避免循环依赖）
@@ -47,6 +57,12 @@ class ContextManager:
     """
 
     @staticmethod
+    def uses_native_group_history(context, is_private: bool) -> bool:
+        """新平台独占群历史的写入权，平台关闭记录时插件也不代写。"""
+        manager = getattr(context, "message_history_manager", None)
+        return not is_private and callable(getattr(manager, "insert_message_chain", None))
+
+    @staticmethod
     def _coerce_plain_text(value: Any) -> str:
         """兼容某些平台 Plain.text=None 的情况。"""
         return value if isinstance(value, str) else ""
@@ -60,8 +76,9 @@ class ContextManager:
     # 系统硬上限：无论如何配置，单个会话最多保存10000条消息
     CUSTOM_STORAGE_HARD_LIMIT: int = 10000
 
-    # 历史截止时间戳：chat_id -> Unix timestamp
-    # 插件重置会话时记录，读取平台历史时过滤掉该时间戳之前的消息
+    # 旧文件是 chat_id -> UNIX 时间戳。空 ID 不能是有效会话，保留给全局重置。
+    _GLOBAL_CUTOFF_KEY = ""
+    _cutoff_lock = Lock()
     _history_cutoff_timestamps: Dict[str, float] = {}
     _cutoff_file_path: Optional[Path] = None
 
@@ -77,6 +94,9 @@ class ContextManager:
                 - 0: 禁用自定义存储
                 - -1: 不限制（但硬上限10000）
         """
+        # 截止点独立于本地备份，即使只读官方历史也需要加载。
+        with ContextManager._cutoff_lock:
+            ContextManager._load_cutoff_timestamps(data_dir)
         if not data_dir:
             # 如果未提供data_dir，记录错误并禁用功能
             logger.error(
@@ -87,7 +107,12 @@ class ContextManager:
             return
 
         # 🔧 修复：统一使用 pathlib.Path 进行路径操作
-        ContextManager.base_storage_path = Path(data_dir) / "chat_history"
+        base = Path(data_dir).resolve() / "chat_history"
+        if base.is_symlink() or base.resolve() != base:
+            logger.error("[上下文管理器] 历史目录不允许通过链接跳转，已禁用本地历史")
+            ContextManager.base_storage_path = None
+            return
+        ContextManager.base_storage_path = base
 
         if not ContextManager.base_storage_path.exists():
             ContextManager.base_storage_path.mkdir(parents=True, exist_ok=True)
@@ -111,57 +136,81 @@ class ContextManager:
                 f"[上下文管理器] 自定义存储每会话限制 {custom_storage_max_messages} 条消息"
             )
 
-        # 加载持久化的历史截止时间戳
-        ContextManager._load_cutoff_timestamps(data_dir)
-
     @staticmethod
     def _load_cutoff_timestamps(data_dir: Optional[str] = None) -> None:
-        """从磁盘加载历史截止时间戳"""
-        if not data_dir:
-            return
-        ContextManager._cutoff_file_path = Path(data_dir) / "history_cutoff.json"
+        """从磁盘加载完整快照后一次替换，避免重载期间短暂丢失截止点。"""
+        path = Path(data_dir).resolve() / "history_cutoff.json" if data_dir else None
+        restored = {}
         try:
-            if ContextManager._cutoff_file_path.exists():
-                with open(ContextManager._cutoff_file_path, "r", encoding="utf-8") as f:
-                    ContextManager._history_cutoff_timestamps = json.load(f)
-                logger.info(
-                    f"[上下文管理器] 已加载 {len(ContextManager._history_cutoff_timestamps)} 个会话的历史截止时间戳"
-                )
-        except Exception as e:
-            logger.warning(f"[上下文管理器] 加载历史截止时间戳失败: {e}")
-            ContextManager._history_cutoff_timestamps = {}
+            if path and path.exists():
+                if path.is_symlink() or path.resolve() != path or path.stat().st_nlink > 1:
+                    path = None
+                    raise ValueError("历史截止文件不能是链接")
+                with path.open("r", encoding="utf-8") as stream:
+                    saved = json.load(stream)
+                if not isinstance(saved, dict):
+                    raise ValueError("历史截止文件格式无效")
+                restored = {
+                    key: history_record.epoch(value) for key, value in saved.items()
+                }
+        except Exception as exc:
+            logger.warning(f"[上下文管理器] 加载历史截止时间戳失败: {exc}")
+            if path == ContextManager._cutoff_file_path:
+                restored = ContextManager._history_cutoff_timestamps
+        ContextManager._cutoff_file_path = path
+        ContextManager._history_cutoff_timestamps = restored
 
     @staticmethod
-    def _save_cutoff_timestamps() -> None:
-        """将历史截止时间戳持久化到磁盘"""
-        if not ContextManager._cutoff_file_path:
-            return
-        try:
-            ContextManager._cutoff_file_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(ContextManager._cutoff_file_path, "w", encoding="utf-8") as f:
-                json.dump(
-                    ContextManager._history_cutoff_timestamps, f, ensure_ascii=False
-                )
-        except Exception as e:
-            logger.warning(f"[上下文管理器] 保存历史截止时间戳失败: {e}")
+    def _commit_history_cutoff(key: str) -> None:
+        """先原子替换文件，再发布新快照，写失败时禁止把重置报告为成功。"""
+        with ContextManager._cutoff_lock:
+            path = ContextManager._cutoff_file_path
+            if path is None:
+                raise RuntimeError("历史截止文件不可用")
+            if path.is_symlink() or path.resolve() != path or (
+                path.exists() and path.stat().st_nlink > 1
+            ):
+                raise ValueError("历史截止文件不能是链接")
+            times = ContextManager._history_cutoff_timestamps.copy()
+            # 旧版按 >= 读取截止点。新写入的边界排除刚好等于重置时刻的记录。
+            times[key] = max(times.get(key, 0), math.nextafter(time.time(), math.inf))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with history_record.replace_text_file(path) as stream:
+                json.dump(times, stream, ensure_ascii=False)
+            ContextManager._history_cutoff_timestamps = times
 
     @staticmethod
     def set_history_cutoff(chat_id: str) -> None:
-        """
-        设置指定会话的历史截止时间戳为当前时间。
-        插件重置会话时调用，之后读取平台历史时会过滤掉此时间之前的消息。
-        """
-        ContextManager._history_cutoff_timestamps[chat_id] = time.time()
-        ContextManager._save_cutoff_timestamps()
-        logger.info(
-            f"[上下文管理器] 已设置历史截止时间戳 chat_id={chat_id}, "
-            f"cutoff={ContextManager._history_cutoff_timestamps[chat_id]}"
-        )
+        """只重置当前会话，空 ID 不得触发全局操作。"""
+        if not chat_id:
+            raise ValueError("缺少会话 ID")
+        ContextManager._commit_history_cutoff(chat_id)
+
+    @staticmethod
+    def set_global_history_cutoff() -> None:
+        """覆盖所有会话，包括冷启动后尚未进入插件内存的群聊。"""
+        ContextManager._commit_history_cutoff(ContextManager._GLOBAL_CUTOFF_KEY)
 
     @staticmethod
     def get_history_cutoff(chat_id: str) -> float:
-        """获取指定会话的历史截止时间戳，返回0表示无截止"""
-        return ContextManager._history_cutoff_timestamps.get(chat_id, 0)
+        """全局、分账号会话及升级前原群号的截止点同时有效，取最新值。"""
+        times = ContextManager._history_cutoff_timestamps
+        return max(
+            times.get(ContextManager._GLOBAL_CUTOFF_KEY, 0),
+            times.get(chat_id, 0),
+            times.get(raw_id(chat_id), 0),
+        )
+
+    @staticmethod
+    def _after_cutoff(messages: list, chat_id: str) -> list:
+        """读取数据库可能跨过重置时刻，返回前再核对一次（含等待中的缓存快照）。"""
+        cutoff = ContextManager.get_history_cutoff(chat_id)
+        if not cutoff:
+            return messages
+        return [
+            message for message in messages
+            if history_record.epoch(getattr(message, "timestamp", None)) >= cutoff
+        ]
 
     @staticmethod
     def _message_to_dict(msg: AstrBotMessage) -> Dict[str, Any]:
@@ -211,9 +260,37 @@ class ContextManager:
             # 返回最小字典
             return {"message_str": "", "timestamp": 0}
 
+    # 多模态 block type → 中文标签映射
+    _BLOCK_TYPE_LABEL: dict = {
+        "image": "图片",
+        "image_url": "图片",
+        "input_image": "图片",
+        "audio": "语音",
+        "input_audio": "语音",
+        "record": "语音",
+        "video": "视频",
+        "file": "文件",
+    }
+
+    @staticmethod
+    def _extract_block_file_info(block: dict) -> str:
+        """从 content block 的 data 字段中提取文件路径/URL/名称。"""
+        data = block.get("data", {})
+        if not isinstance(data, dict):
+            return ""
+        for key in ("file", "url", "path", "name", "file_name"):
+            val = data.get(key)
+            if val and str(val).strip():
+                return str(val).strip()
+        return ""
+
     @staticmethod
     def _content_block_to_text(block: Any) -> tuple[str, bool]:
-        """提取单个 content block 的文本，并标记是否为非文本块。"""
+        """提取单个 content block 的文本，并标记是否为非文本块。
+
+        改进：对已知多模态类型（video/audio/file），尝试从 data 中提取
+        文件路径/URL，生成带路径信息的占位符而非空文本。
+        """
         if block is None:
             return "", False
 
@@ -231,6 +308,13 @@ class ContextManager:
 
         block_type = str(block.get("type", "") or "").lower()
 
+        if isinstance(block.get("message"), list):
+            return ContextManager._content_to_safe_text(block["message"]), False
+        if block_type == "at":
+            return "@" + str(block.get("name") or block.get("user_id") or "成员"), False
+        if block_type == "reply":
+            return f"[引用: {block.get('text') or '消息'}]", False
+
         text_value = block.get("text")
         if text_value is not None:
             return str(text_value), False
@@ -245,19 +329,16 @@ class ContextManager:
             if nested_text:
                 return nested_text, False
 
-        if block_type in {
-            "image",
-            "image_url",
-            "input_image",
-            "audio",
-            "input_audio",
-            "file",
-            "video",
-        }:
-            return "", True
+        # 已知多模态类型：尝试提取文件信息，保留到占位符中
+        label = ContextManager._BLOCK_TYPE_LABEL.get(block_type)
+        if label:
+            file_info = ContextManager._extract_block_file_info(block)
+            if file_info:
+                return f"[{label}: {file_info}]", True
+            return f"[{label}]", True
 
         if block_type:
-            return "", True
+            return f"[{block_type}]", True
 
         return str(block), False
 
@@ -283,28 +364,19 @@ class ContextManager:
 
         if isinstance(content, list):
             text_parts = []
-            has_non_text = False
-            only_image_blocks = bool(content)
-
+            non_text_labels = []  # 收集非文本块的类型标签
             for item in content:
                 text, item_has_non_text = ContextManager._content_block_to_text(item)
                 if text:
                     text_parts.append(text)
-                    only_image_blocks = False
                 if item_has_non_text:
-                    has_non_text = True
-                    if not (
-                        isinstance(item, dict)
-                        and "image" in str(item.get("type", "") or "").lower()
-                    ):
-                        only_image_blocks = False
-                elif not isinstance(item, dict):
-                    only_image_blocks = False
+                    non_text_labels.append(text or "[多模态消息]")
 
             if text_parts:
                 return "".join(text_parts)
-            if has_non_text:
-                return "[图片]" if only_image_blocks else "[多模态消息]"
+            # 所有块都是非文本：返回收集到的类型标签（如 [视频]/[语音]/[文件]）
+            if non_text_labels:
+                return "".join(non_text_labels)
             return ""
 
         return str(content)
@@ -318,6 +390,195 @@ class ContextManager:
             except (TypeError, ValueError):
                 return ContextManager._content_to_safe_text(content)
         return content
+
+    @staticmethod
+    def _build_multimodal_conversation_content(
+        text: Any, image_urls: list | None = None
+    ) -> Any:
+        """构建 conversation.content 里的多模态消息；优先按图片占位原位插入。"""
+        safe_text = ContextManager._content_to_safe_text(text)
+        valid_image_urls = [str(u) for u in (image_urls or []) if u]
+        if not valid_image_urls:
+            return safe_text
+
+        multimodal_content = []
+        image_idx = 0
+        last_pos = 0
+        marker_re = re.compile(r"\[图片\]|\[Image\]")
+
+        for match in marker_re.finditer(safe_text):
+            text_part = safe_text[last_pos : match.start()]
+            if text_part:
+                multimodal_content.append({"type": "text", "text": text_part})
+            if image_idx < len(valid_image_urls):
+                multimodal_content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": valid_image_urls[image_idx]},
+                    }
+                )
+                image_idx += 1
+            else:
+                multimodal_content.append({"type": "text", "text": match.group(0)})
+            last_pos = match.end()
+
+        tail_text = safe_text[last_pos:]
+        if tail_text:
+            multimodal_content.append({"type": "text", "text": tail_text})
+        elif safe_text == "" and not multimodal_content:
+            pass
+        elif image_idx == 0 and safe_text:
+            # 没有占位符时，保留完整文本并把图片追加到末尾。
+            multimodal_content.append({"type": "text", "text": safe_text})
+
+        while image_idx < len(valid_image_urls):
+            multimodal_content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": valid_image_urls[image_idx]},
+                }
+            )
+            image_idx += 1
+
+        if not multimodal_content:
+            return ""
+        return multimodal_content
+
+    @staticmethod
+    def _build_platform_history_content(
+        text: Any, image_urls: list | None = None
+    ) -> list:
+        """构建 platform_message_history.content，图片按占位符原位插入。"""
+        safe_text = ContextManager._content_to_safe_text(text)
+        valid_image_urls = [str(u) for u in (image_urls or []) if u]
+        if not valid_image_urls:
+            return [{"type": "text", "data": {"text": safe_text}}]
+
+        message_chain = []
+        image_idx = 0
+        last_pos = 0
+        marker_re = re.compile(r"\[图片\]|\[Image\]")
+
+        for match in marker_re.finditer(safe_text):
+            text_part = safe_text[last_pos : match.start()]
+            if text_part:
+                message_chain.append({"type": "text", "data": {"text": text_part}})
+            if image_idx < len(valid_image_urls):
+                message_chain.append(
+                    {
+                        "type": "image",
+                        "data": {"file": valid_image_urls[image_idx]},
+                    }
+                )
+                image_idx += 1
+            else:
+                message_chain.append(
+                    {"type": "text", "data": {"text": match.group(0)}}
+                )
+            last_pos = match.end()
+
+        tail_text = safe_text[last_pos:]
+        if tail_text:
+            message_chain.append({"type": "text", "data": {"text": tail_text}})
+        elif image_idx == 0 and safe_text:
+            message_chain.append({"type": "text", "data": {"text": safe_text}})
+
+        while image_idx < len(valid_image_urls):
+            message_chain.append(
+                {
+                    "type": "image",
+                    "data": {"file": valid_image_urls[image_idx]},
+                }
+            )
+            image_idx += 1
+
+        return message_chain or [{"type": "text", "data": {"text": safe_text}}]
+
+    @staticmethod
+    def _build_cache_history_checkpoint_id(message_id: Any) -> str | None:
+        """为缓存转正消息生成稳定 checkpoint，避免重试写入 platform_message_history 重复。"""
+        try:
+            raw = str(message_id or "").strip()
+            if not raw:
+                return None
+            digest = hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()
+            return f"gcp_cache:{digest[:32]}"
+        except Exception:
+            return None
+
+    @staticmethod
+    async def _platform_history_checkpoint_exists(
+        message_history_manager: Any,
+        platform_id: str,
+        user_id: str,
+        checkpoint_id: str | None,
+        page_size: int = 200,
+    ) -> bool:
+        if not checkpoint_id or not message_history_manager:
+            return False
+        try:
+            recent_history = await message_history_manager.get(
+                platform_id=platform_id,
+                user_id=user_id,
+                page=1,
+                page_size=page_size,
+            )
+            for item in recent_history or []:
+                if checkpoint_id in (
+                    getattr(item, "llm_checkpoint_id", None),
+                    getattr(item, "turn_id", None),
+                ):
+                    return True
+        except Exception as e:
+            logger.warning(
+                f"[platform_message_history] checkpoint 查重失败，降级继续写入: {e}"
+            )
+        return False
+
+    @staticmethod
+    async def insert_platform_history_for_cache_message(
+        context: "Context",
+        platform_id: str,
+        user_id: str,
+        content: list,
+        sender_id: str,
+        sender_name: str,
+        message_id: Any = None,
+        log_prefix: str = "platform_message_history",
+    ) -> bool:
+        """写入缓存转正消息到 platform_message_history，带稳定 checkpoint 去重兜底。"""
+        if not context or not platform_id or not user_id:
+            return False
+        manager = getattr(context, "message_history_manager", None)
+        if not manager:
+            return False
+
+        checkpoint_id = ContextManager._build_cache_history_checkpoint_id(message_id)
+        if await ContextManager._platform_history_checkpoint_exists(
+            manager, platform_id, user_id, checkpoint_id
+        ):
+            if DEBUG_MODE:
+                logger.info(
+                    f"[{log_prefix}] 检测到已写入的缓存转正记录，跳过重复插入"
+                )
+            return True
+
+        kwargs = {
+            "platform_id": platform_id,
+            "user_id": user_id,
+            "content": content,
+            "sender_id": sender_id,
+            "sender_name": sender_name,
+        }
+        if checkpoint_id:
+            parameters = inspect.signature(manager.insert).parameters
+            for field in ("turn_id", "llm_checkpoint_id"):
+                if field in parameters:
+                    kwargs[field] = checkpoint_id
+                    break
+        # 入库后抛出的 TypeError 不能视为参数错误再写一次。
+        await manager.insert(**kwargs)
+        return True
 
     @staticmethod
     def _dict_to_message(msg_dict: Dict[str, Any]) -> AstrBotMessage:
@@ -382,7 +643,7 @@ class ContextManager:
             return empty_msg
 
     @staticmethod
-    def _get_storage_path(platform_name: str, is_private: bool, chat_id: str) -> Path:
+    def _get_storage_path(platform_name: str, is_private: bool, chat_id: str) -> Optional[Path]:
         """
         获取历史消息的本地存储路径
 
@@ -420,12 +681,28 @@ class ContextManager:
 
         # 🔧 修复：统一使用 pathlib.Path 进行路径操作
         chat_type = "private" if is_private else "group"
-        directory = ContextManager.base_storage_path / platform_name / chat_type
-
-        if not directory.exists():
+        base = ContextManager.base_storage_path
+        try:
+            for part in (platform_name, chat_id):
+                if (
+                    not isinstance(part, str)
+                    or not part
+                    or part.endswith((".", " "))
+                    or re.search(r'[<>:"/\\|?*\x00-\x1f]', part)
+                    or re.fullmatch(r"(?:con|prn|aux|nul|com\d|lpt\d)(?:\..*)?", part, re.I)
+                ):
+                    return None
+            directory = base / platform_name / chat_type
+            file_path = directory / f"{chat_id}.json"
+            if file_path.resolve() != file_path or file_path.is_symlink():
+                return None
+            if file_path.exists() and (not file_path.is_file() or file_path.stat().st_nlink > 1):
+                return None
             directory.mkdir(parents=True, exist_ok=True)
-
-        return directory / f"{chat_id}.json"
+            return file_path
+        except (OSError, RuntimeError, ValueError):
+            logger.warning("[上下文管理器] 历史文件路径无效，跳过自定义存储")
+            return None
 
     @staticmethod
     def _get_effective_storage_limit() -> int:
@@ -447,9 +724,13 @@ class ContextManager:
     def _get_event_message_timestamp(event) -> float:
         """安全获取事件消息的原始时间戳，失败时回退到当前时间"""
         try:
-            ts = event.message_obj.timestamp
+            ts = history_record.epoch(event.message_obj.timestamp)
             if ts:
-                return float(ts)
+                # AstrBot 消息常只有整秒。仅用同秒的原生事件创建时间区分重置前后。
+                created = history_record.epoch(getattr(event, "created_at", None))
+                if ts.is_integer() and int(created) == ts:
+                    return created
+                return ts
         except Exception:
             pass
         return datetime.now().timestamp()
@@ -519,13 +800,12 @@ class ContextManager:
         skip_count = total - keep_count
 
         # 第二遍：逐行处理，跳过前 skip_count 条消息，保留剩余消息
-        temp_path = file_path.with_suffix(".tmp")
         try:
             message_index = 0  # 当前处于第几条消息（从1开始）
 
             with (
+                history_record.replace_text_file(file_path) as dst,
                 open(file_path, "r", encoding="utf-8") as src,
-                open(temp_path, "w", encoding="utf-8") as dst,
             ):
                 dst.write("[\n")
 
@@ -545,22 +825,12 @@ class ContextManager:
 
                 dst.write("]\n")
 
-            # 替换原文件（Windows下需先删除原文件才能重命名）
-            file_path.unlink()
-            temp_path.rename(file_path)
-
             logger.info(
                 f"[自定义存储裁剪] 裁剪完成: {total} → {keep_count} 条（丢弃最旧的 {skip_count} 条）"
             )
             return True
 
         except Exception as e:
-            # 清理临时文件
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except Exception:
-                pass
             logger.error(f"[自定义存储裁剪] 裁剪文件失败: {e}")
             return False
 
@@ -607,14 +877,13 @@ class ContextManager:
                     char = f.read(1)
                     if char == "]":
                         break
+                    if not char.isspace():
+                        logger.warning("[自定义存储] 历史数组结尾异常，保留原文件")
+                        return False
                     pos -= 1
 
                 if pos < 0:
-                    # 找不到 ']'，文件格式损坏，重新创建
-                    f.seek(0)
-                    json.dump([message_dict], f, ensure_ascii=False, indent=2)
-                    f.truncate()
-                    return True
+                    return False
 
                 # 检查数组是否有内容（']' 前面是否有非空白、非 '[' 的字符）
                 check_pos = pos - 1
@@ -623,10 +892,14 @@ class ContextManager:
                     f.seek(check_pos)
                     char = f.read(1)
                     if not char.isspace():
+                        if char not in {"[", "}"}:
+                            return False
                         has_content = char != "["
                         break
                     check_pos -= 1
 
+                if check_pos < 0:
+                    return False
                 # 在 ']' 的位置写入新消息
                 f.seek(pos)
                 if has_content:
@@ -656,6 +929,15 @@ class ContextManager:
             deleted_count = 0
             for json_file in ContextManager.base_storage_path.rglob("*.json"):
                 try:
+                    segments = json_file.relative_to(ContextManager.base_storage_path).parts
+                    if (
+                        len(segments) != 3
+                        or segments[1] not in {"group", "private"}
+                        or json_file.is_symlink()
+                        or json_file.resolve() != json_file
+                        or json_file.stat().st_nlink > 1
+                    ):
+                        continue
                     json_file.unlink()
                     deleted_count += 1
                 except Exception as e:
@@ -710,7 +992,7 @@ class ContextManager:
             # 获取平台和聊天信息
             platform_name = event.get_platform_name()
             is_private = event.is_private_chat()
-            chat_id = event.get_group_id() if not is_private else event.get_sender_id()
+            chat_id = state_id(event)
 
             if not chat_id:
                 logger.warning("无法获取聊天ID,跳过历史消息提取")
@@ -722,7 +1004,7 @@ class ContextManager:
             )
 
             # 🔧 修复：使用 Path 对象的 exists() 方法
-            if not file_path.exists():
+            if file_path is None or not file_path.exists():
                 if DEBUG_MODE:
                     logger.info(f"历史消息文件不存在: {file_path}")
                 return []
@@ -824,7 +1106,7 @@ class ContextManager:
             )
 
             # 🔧 修复：使用 Path 对象的 exists() 方法
-            if not file_path.exists():
+            if file_path is None or not file_path.exists():
                 if DEBUG_MODE:
                     logger.info(f"历史消息文件不存在: {file_path}")
                 return []
@@ -909,28 +1191,25 @@ class ContextManager:
             msg.platform_name = platform_name
 
             # 处理时间戳
-            if hasattr(history_item, "created_at") and history_item.created_at:
-                if isinstance(history_item.created_at, datetime):
-                    msg.timestamp = int(history_item.created_at.timestamp())
-                else:
-                    msg.timestamp = 0
-            else:
-                msg.timestamp = 0
+            # 平台 TimestampMixin 以 UTC 生成时间，SQLite 读回的 datetime 没有 tzinfo。
+            msg.timestamp = history_record.epoch(getattr(history_item, "created_at", None))
 
-            # 设置消息类型
             msg.type = (
                 MessageType.FRIEND_MESSAGE if is_private else MessageType.GROUP_MESSAGE
             )
 
             if not is_private:
-                msg.group_id = chat_id
+                msg.group_id = raw_id(chat_id)
 
             # 设置发送者信息
             sender_id = history_item.sender_id or ""
+            if isinstance(content, dict) and content.get("type") == "bot":
+                sender_id = bot_id
             sender_name = history_item.sender_name or "未知用户"
             msg.sender = MessageMember(user_id=sender_id, nickname=sender_name)
             msg.self_id = bot_id
-            msg.session_id = chat_id
+            msg.session_id = raw_id(chat_id)
+            msg.platform_history_id = history_item.id
             msg.message_id = f"official_{history_item.id}" if history_item.id else ""
 
             return msg
@@ -947,238 +1226,164 @@ class ContextManager:
         context: "Context" = None,
         cached_messages: List[AstrBotMessage] = None,
     ) -> List[AstrBotMessage]:
-        """
-        获取历史消息记录（优先官方存储，回退自定义存储）
+        """普通消息和并发等待后刷新共用相同的会话及过滤条件。"""
+        guard_session(getattr(event, "session_id", "") or "", probability=0.05)
+        return await ContextManager.get_history_messages_by_params_with_fallback(
+            platform_name=event.get_platform_name(),
+            platform_id=event.get_platform_id(),
+            is_private=event.is_private_chat(),
+            chat_id=state_id(event),
+            bot_id=event.get_self_id(),
+            max_messages=max_messages,
+            context=context,
+            cached_messages=cached_messages,
+            unified_msg_origin=event.unified_msg_origin,
+            current_row_id=ContextManager.platform_row_id(event),
+        )
 
-        读取策略：
-        1. 优先从官方 message_history_manager 读取
-        2. 如果官方读取失败或数据不足，回退到自定义 JSON 存储
-        3. 正确拼接缓存消息，构建完整上下文
+    @staticmethod
+    def platform_row_id(event) -> Optional[int]:
+        """平台原生群历史可能已在进入插件前记录当前消息。"""
+        get_extra = getattr(event, "get_extra", None)
+        if callable(get_extra):
+            row_id = get_extra("_current_platform_message_history_id", None)
+            if isinstance(row_id, int) and row_id > 0:
+                return row_id
+        return None
 
-        Args:
-            event: 消息事件对象
-            max_messages: 最大消息数量
-                - 正数: 限制条数
-                - 0: 不获取
-                - -1: 不限制
-            context: Context 对象（用于访问官方存储）
-            cached_messages: 缓存的消息列表（尚未持久化的消息）
+    @staticmethod
+    def cache_ids(event) -> dict:
+        """处理实例 ID 用于并发控制，存档另保留原始事件和平台行的身份。"""
+        history_record.note_receiver(event.unified_msg_origin, event.get_self_id())
+        return {
+            "source_event_id": source_id(event),
+            "platform_history_id": ContextManager.platform_row_id(event),
+        }
 
-        Returns:
-            历史消息列表（已按时间排序，包含缓存消息）
-        """
-        try:
-            _sid = getattr(event, "session_id", "") or ""
-            guard_session(_sid, probability=0.05)
-
-            # 🔧 修复：确保 max_messages 是整数类型
-            if not isinstance(max_messages, int):
-                try:
-                    max_messages = int(max_messages)
-                except (ValueError, TypeError):
-                    logger.warning(
-                        f"⚠️ max_messages 值 '{max_messages}' 无法转换为整数，使用默认值 -1"
-                    )
-                    max_messages = -1
-
-            # 如果配置为0,不获取历史消息
-            if max_messages == 0:
-                if DEBUG_MODE:
-                    logger.info("配置为不获取历史消息")
-                # 即使不获取历史，也要返回缓存消息
-                return cached_messages or []
-
-            # 获取平台和聊天信息
-            platform_name = event.get_platform_name()
-            platform_id = event.get_platform_id()
-            is_private = event.is_private_chat()
-            chat_id = event.get_group_id() if not is_private else event.get_sender_id()
-            bot_id = event.get_self_id()
-
-            if not chat_id:
-                logger.warning("无法获取聊天ID,跳过历史消息提取")
-                return cached_messages or []
-
-            # 硬上限保护
-            HARD_LIMIT = 500
-            if max_messages == -1:
-                effective_limit = HARD_LIMIT
-            else:
-                effective_limit = min(max_messages, HARD_LIMIT)
-
-            history: List[AstrBotMessage] = []
-            official_success = False
-
-            # ========== 1. 优先尝试从官方存储读取 ==========
-            if context and hasattr(context, "message_history_manager"):
-                try:
-                    if DEBUG_MODE:
-                        logger.info("[上下文管理器] 尝试从官方存储读取历史消息...")
-
-                    official_history = await context.message_history_manager.get(
-                        platform_id=platform_id,
-                        user_id=chat_id,
-                        page=1,
-                        page_size=effective_limit,
-                    )
-
-                    if official_history and len(official_history) > 0:
-                        # 转换官方格式为 AstrBotMessage
-                        for item in official_history:
-                            msg = ContextManager._official_history_to_message(
-                                history_item=item,
-                                platform_name=platform_name,
-                                is_private=is_private,
-                                chat_id=chat_id,
-                                bot_id=bot_id,
-                            )
-                            if msg and msg.message_str:  # 只添加有内容的消息
-                                history.append(msg)
-
-                        # 🔧 修复：按历史截止时间戳过滤，丢弃插件重置之前的旧消息
-                        cutoff_ts = ContextManager.get_history_cutoff(chat_id)
-                        if cutoff_ts > 0 and history:
-                            before_count = len(history)
-                            history = [
-                                m
-                                for m in history
-                                if (getattr(m, "timestamp", 0) or 0) >= cutoff_ts
-                            ]
-                            filtered = before_count - len(history)
-                            if filtered > 0:
-                                logger.info(
-                                    f"[上下文管理器] 历史截止过滤: 丢弃 {filtered} 条旧消息 "
-                                    f"(cutoff={cutoff_ts}, chat_id={chat_id})"
-                                )
-
-                        if len(history) > 0:
-                            official_success = True
-                            logger.info(
-                                f"[上下文管理器] 从官方存储读取到 {len(history)} 条历史消息"
-                            )
-                    else:
-                        if DEBUG_MODE:
-                            logger.info("[上下文管理器] 官方存储无历史消息")
-
-                except Exception as e:
-                    logger.warning(f"[上下文管理器] 从官方存储读取失败: {e}")
-                    official_success = False
-
-            # ========== 2. 回退到自定义存储 ==========
-            if not official_success:
-                if DEBUG_MODE:
-                    logger.info("[上下文管理器] 回退到自定义存储读取历史消息...")
-
-                # 使用现有的自定义存储读取方法
-                history = ContextManager.get_history_messages(event, max_messages)
-
-                if history:
-                    logger.info(
-                        f"[上下文管理器] 从自定义存储读取到 {len(history)} 条历史消息"
-                    )
-                else:
-                    if DEBUG_MODE:
-                        logger.info("[上下文管理器] 自定义存储也无历史消息")
-
-            # ========== 3. 拼接缓存消息 ==========
-            # 🔧 v1.2.0 修复：改进缓存消息合并逻辑，确保缓存消息能正确拼接到上下文
-            if cached_messages:
-                # 构建历史消息的去重集合（使用 message_id 或 内容+发送者+时间戳 组合）
-                history_dedup_set = set()
-                for msg in history:
-                    # 优先使用 message_id 去重
-                    msg_id = getattr(msg, "message_id", None)
-                    if (
-                        msg_id
-                        and not msg_id.startswith("cached_")
-                        and not msg_id.startswith("official_")
-                    ):
-                        history_dedup_set.add(f"id:{msg_id}")
-
-                    # 同时使用 内容+发送者+时间戳 组合去重（作为备用）
-                    content = getattr(msg, "message_str", "") or ""
-                    sender_id = ""
-                    if hasattr(msg, "sender") and msg.sender:
-                        sender_id = getattr(msg.sender, "user_id", "") or ""
-                    ts = getattr(msg, "timestamp", 0) or 0
-                    if content:  # 只有有内容的消息才加入去重集合
-                        history_dedup_set.add(
-                            f"content:{content}|sender:{sender_id}|ts:{ts}"
-                        )
-
-                # 过滤掉已经在历史中的缓存消息
-                new_cached = []
-                skipped_count = 0
-                for cached_msg in cached_messages:
-                    is_duplicate = False
-
-                    # 检查 message_id 是否重复
-                    cached_msg_id = getattr(cached_msg, "message_id", None)
-                    if cached_msg_id and not cached_msg_id.startswith("cached_"):
-                        if f"id:{cached_msg_id}" in history_dedup_set:
-                            is_duplicate = True
-
-                    # 如果 message_id 没有匹配，检查内容组合是否重复
-                    if not is_duplicate:
-                        cached_content = getattr(cached_msg, "message_str", "") or ""
-                        cached_sender = ""
-                        if hasattr(cached_msg, "sender") and cached_msg.sender:
-                            cached_sender = (
-                                getattr(cached_msg.sender, "user_id", "") or ""
-                            )
-                        cached_ts = getattr(cached_msg, "timestamp", 0) or 0
-
-                        if cached_content:
-                            dedup_key = f"content:{cached_content}|sender:{cached_sender}|ts:{cached_ts}"
-                            if dedup_key in history_dedup_set:
-                                is_duplicate = True
-
-                    if not is_duplicate:
-                        new_cached.append(cached_msg)
-                        # 将新添加的消息也加入去重集合，避免缓存内部重复
-                        if cached_msg_id:
-                            history_dedup_set.add(f"id:{cached_msg_id}")
-                        if cached_content:
-                            history_dedup_set.add(
-                                f"content:{cached_content}|sender:{cached_sender}|ts:{cached_ts}"
-                            )
-                    else:
-                        skipped_count += 1
-
-                if new_cached:
-                    history.extend(new_cached)
-                    logger.info(
-                        f"📦 [缓存拼接] 拼接了 {len(new_cached)} 条缓存消息到上下文"
-                        + (
-                            f"（跳过 {skipped_count} 条重复）"
-                            if skipped_count > 0
-                            else ""
-                        )
-                    )
-                elif skipped_count > 0:
-                    logger.info(
-                        f"📦 [缓存拼接] 所有 {skipped_count} 条缓存消息都已在历史中，无需拼接"
-                    )
-
-            # ========== 4. 按时间排序并截断 ==========
-            # 按时间戳排序
-            history.sort(
-                key=lambda m: (
-                    m.timestamp if hasattr(m, "timestamp") and m.timestamp else 0
+    @staticmethod
+    def cached_to_messages(cached, platform_name, is_private, chat_id, bot_id):
+        """将缓存转换成可显示的历史消息，不以时间戳代替来源 ID。"""
+        messages = []
+        for item in cached:
+            if isinstance(item, AstrBotMessage):
+                messages.append(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            try:
+                content = MessageProcessor.format_message_for_context_display(
+                    ContextManager._content_to_safe_text(item.get("content", "")),
+                    item.get("mention_info"),
+                    item.get("is_at_all_message", False),
+                    item.get("persistent_poke_event_text", ""),
+                    item.get("poke_trace_text", ""),
                 )
+                msg = history_record.to_message(
+                    history_record.cache_entry(item, content),
+                    ContextManager._content_to_safe_text,
+                    platform_name, is_private, chat_id, bot_id,
+                )
+                if msg is not None:
+                    msg._chatplus_pending = True
+                    msg.platform_history_id = item.get("platform_history_id")
+                    messages.append(msg)
+            except Exception as exc:
+                logger.warning(f"[上下文管理器] 跳过无法转换的缓存记录: {exc}")
+        return ContextManager._after_cutoff(messages, chat_id)
+
+    @staticmethod
+    async def _read_conversation_messages(
+        context, origin, platform_name, is_private, chat_id, bot_id, limit, cutoff
+    ):
+        """只读取当前会话所选对话。正文已有的时间和身份由格式化阶段识别。"""
+        cm = getattr(context, "conversation_manager", None)
+        if not cm or not origin:
+            return []
+        cid = await cm.get_curr_conversation_id(origin)
+        if not cid:
+            return []
+        conversation = await cm.get_conversation(
+            unified_msg_origin=origin, conversation_id=cid
+        )
+        records = history_record.own_records(
+            history_record.read_history(conversation, origin), origin, bot_id
+        )
+        if not records:
+            return []
+        try:
+            from .persona_selection import session_persona
+
+            _, persona = await session_persona(context, origin, platform_name)
+            dialogs = persona.get("_begin_dialogs_processed", [])
+            # 仅匹配人设开场预设，不对普通历史按内容去重。
+            if dialogs and len(records) >= len(dialogs) and all(
+                not history_record.record_id(record)
+                and not record.get("timestamp")
+                and record.get("role") == dialog.get("role")
+                and record.get("content") == dialog.get("content")
+                for record, dialog in zip(records, dialogs)
+            ):
+                records = records[len(dialogs):]
+        except Exception as exc:
+            if DEBUG_MODE:
+                logger.warning(f"[上下文管理器] 无法读取人设预设，保留原始历史: {exc}")
+
+        history = []
+        for item in reversed(records):
+            msg = history_record.to_message(
+                item, ContextManager._content_to_safe_text,
+                platform_name, is_private, chat_id, bot_id,
             )
+            if msg is not None and msg.timestamp >= cutoff:
+                history.append(msg)
+                if len(history) >= limit:
+                    break
+        history.reverse()
+        return history
 
-            # 截断到有效限制
-            if len(history) > effective_limit:
-                history = history[-effective_limit:]
-
-            logger.info(f"[上下文管理器] 最终获取历史消息 {len(history)} 条")
-            return history
-
-        except Exception as e:
-            logger.error(f"[上下文管理器] 获取历史消息失败: {e}")
-            # 发生错误时，至少返回缓存消息
-            return cached_messages or []
+    @staticmethod
+    async def _read_platform_messages(
+        context, origin, platform_name, platform_id, is_private, chat_id,
+        bot_id, limit, cutoff, current_row_id,
+    ):
+        manager = getattr(context, "message_history_manager", None)
+        if not manager or not platform_id or history_record.shared_origin(origin):
+            return []
+        native = ContextManager.uses_native_group_history(context, is_private)
+        if native:
+            if not origin or platform_name == "webchat":
+                return []
+            settings = context.get_config(umo=origin).get("provider_ltm_settings", {})
+            if not settings.get("group_message_history_enable", False):
+                return []
+        # 4.30.5 以平台实例和完整来源为键。旧平台仅按实例和原群号存储。
+        key = origin if native else raw_id(chat_id)
+        items = await manager.get(
+            platform_id=platform_id,
+            user_id=key,
+            page=1,
+            page_size=limit + int(bool(current_row_id)),
+        )
+        history = []
+        for item in items or ():
+            if getattr(item, "platform_id", platform_id) != platform_id:
+                continue
+            if getattr(item, "user_id", key) != key:
+                continue
+            if native:
+                row_id = getattr(item, "id", None)
+                if current_row_id and isinstance(row_id, int) and row_id >= current_row_id:
+                    continue
+                # 平台 on_llm_response 发生在发送之前，不能据此认定机器人已发言。
+                content = getattr(item, "content", None)
+                if not isinstance(content, dict) or content.get("type") != "user":
+                    continue
+            msg = ContextManager._official_history_to_message(
+                item, platform_name, is_private, chat_id, bot_id
+            )
+            if msg is not None and msg.message_str and msg.timestamp >= cutoff:
+                history.append(msg)
+        return history[-limit:]
 
     @staticmethod
     async def get_history_messages_by_params_with_fallback(
@@ -1190,208 +1395,45 @@ class ContextManager:
         max_messages: int,
         context: "Context" = None,
         cached_messages: List[AstrBotMessage] = None,
+        unified_msg_origin: str = "",
+        current_row_id: Optional[int] = None,
     ) -> List[AstrBotMessage]:
-        """
-        根据参数获取历史消息记录（优先官方存储，回退自定义存储）
-        用于主动对话等场景，无需 event 对象
-
-        Args:
-            platform_name: 平台名称
-            platform_id: 平台ID
-            is_private: 是否私聊
-            chat_id: 聊天ID
-            bot_id: 机器人ID
-            max_messages: 最大消息数量
-            context: Context 对象（用于访问官方存储）
-            cached_messages: 缓存的消息列表
-
-        Returns:
-            历史消息列表
-        """
+        """优先取对话历史，其次平台群历史和本地备份。镜像存储之间不重复拼接。"""
         try:
-            # 🔧 修复：确保 max_messages 是整数类型
-            if not isinstance(max_messages, int):
-                try:
-                    max_messages = int(max_messages)
-                except (ValueError, TypeError):
-                    logger.warning(
-                        f"⚠️ max_messages 值 '{max_messages}' 无法转换为整数，使用默认值 -1"
-                    )
-                    max_messages = -1
-
-            # 如果配置为0,不获取历史消息
-            if max_messages == 0:
-                return cached_messages or []
-
-            if not chat_id:
-                logger.warning("无法获取聊天ID,跳过历史消息提取")
-                return cached_messages or []
-
-            # 硬上限保护
-            HARD_LIMIT = 500
-            if max_messages == -1:
-                effective_limit = HARD_LIMIT
-            else:
-                effective_limit = min(max_messages, HARD_LIMIT)
-
-            history: List[AstrBotMessage] = []
-            official_success = False
-
-            # ========== 1. 优先尝试从官方存储读取 ==========
-            if context and hasattr(context, "message_history_manager") and platform_id:
-                try:
-                    if DEBUG_MODE:
-                        logger.info("[上下文管理器] 尝试从官方存储读取历史消息...")
-
-                    official_history = await context.message_history_manager.get(
-                        platform_id=platform_id,
-                        user_id=chat_id,
-                        page=1,
-                        page_size=effective_limit,
-                    )
-
-                    if official_history and len(official_history) > 0:
-                        for item in official_history:
-                            msg = ContextManager._official_history_to_message(
-                                history_item=item,
-                                platform_name=platform_name,
-                                is_private=is_private,
-                                chat_id=chat_id,
-                                bot_id=bot_id,
-                            )
-                            if msg and msg.message_str:
-                                history.append(msg)
-
-                        # 🔧 修复：按历史截止时间戳过滤，丢弃插件重置之前的旧消息
-                        cutoff_ts = ContextManager.get_history_cutoff(chat_id)
-                        if cutoff_ts > 0 and history:
-                            before_count = len(history)
-                            history = [
-                                m
-                                for m in history
-                                if (getattr(m, "timestamp", 0) or 0) >= cutoff_ts
-                            ]
-                            filtered = before_count - len(history)
-                            if filtered > 0:
-                                logger.info(
-                                    f"[上下文管理器] 历史截止过滤: 丢弃 {filtered} 条旧消息 "
-                                    f"(cutoff={cutoff_ts}, chat_id={chat_id})"
-                                )
-
-                        if len(history) > 0:
-                            official_success = True
-                            logger.info(
-                                f"[上下文管理器] 从官方存储读取到 {len(history)} 条历史消息"
-                            )
-
-                except Exception as e:
-                    logger.warning(f"[上下文管理器] 从官方存储读取失败: {e}")
-
-            # ========== 2. 回退到自定义存储 ==========
-            if not official_success:
-                history = ContextManager.get_history_messages_by_params(
-                    platform_name, is_private, chat_id, max_messages
-                )
-                if history:
-                    logger.info(
-                        f"[上下文管理器] 从自定义存储读取到 {len(history)} 条历史消息"
-                    )
-
-            # ========== 3. 拼接缓存消息 ==========
-            # 🔧 v1.2.0 修复：改进缓存消息合并逻辑，确保缓存消息能正确拼接到上下文
-            if cached_messages:
-                # 构建历史消息的去重集合（使用 message_id 或 内容+发送者+时间戳 组合）
-                history_dedup_set = set()
-                for msg in history:
-                    # 优先使用 message_id 去重
-                    msg_id = getattr(msg, "message_id", None)
-                    if (
-                        msg_id
-                        and not msg_id.startswith("cached_")
-                        and not msg_id.startswith("official_")
-                    ):
-                        history_dedup_set.add(f"id:{msg_id}")
-
-                    # 同时使用 内容+发送者+时间戳 组合去重（作为备用）
-                    content = getattr(msg, "message_str", "") or ""
-                    sender_id = ""
-                    if hasattr(msg, "sender") and msg.sender:
-                        sender_id = getattr(msg.sender, "user_id", "") or ""
-                    ts = getattr(msg, "timestamp", 0) or 0
-                    if content:
-                        history_dedup_set.add(
-                            f"content:{content}|sender:{sender_id}|ts:{ts}"
-                        )
-
-                # 过滤掉已经在历史中的缓存消息
-                new_cached = []
-                skipped_count = 0
-                for cached_msg in cached_messages:
-                    is_duplicate = False
-
-                    # 检查 message_id 是否重复
-                    cached_msg_id = getattr(cached_msg, "message_id", None)
-                    if cached_msg_id and not cached_msg_id.startswith("cached_"):
-                        if f"id:{cached_msg_id}" in history_dedup_set:
-                            is_duplicate = True
-
-                    # 如果 message_id 没有匹配，检查内容组合是否重复
-                    if not is_duplicate:
-                        cached_content = getattr(cached_msg, "message_str", "") or ""
-                        cached_sender = ""
-                        if hasattr(cached_msg, "sender") and cached_msg.sender:
-                            cached_sender = (
-                                getattr(cached_msg.sender, "user_id", "") or ""
-                            )
-                        cached_ts = getattr(cached_msg, "timestamp", 0) or 0
-
-                        if cached_content:
-                            dedup_key = f"content:{cached_content}|sender:{cached_sender}|ts:{cached_ts}"
-                            if dedup_key in history_dedup_set:
-                                is_duplicate = True
-
-                    if not is_duplicate:
-                        new_cached.append(cached_msg)
-                        # 将新添加的消息也加入去重集合
-                        if cached_msg_id:
-                            history_dedup_set.add(f"id:{cached_msg_id}")
-                        if cached_content:
-                            history_dedup_set.add(
-                                f"content:{cached_content}|sender:{cached_sender}|ts:{cached_ts}"
-                            )
-                    else:
-                        skipped_count += 1
-
-                if new_cached:
-                    history.extend(new_cached)
-                    logger.info(
-                        f"📦 [缓存拼接] 拼接了 {len(new_cached)} 条缓存消息到上下文"
-                        + (
-                            f"（跳过 {skipped_count} 条重复）"
-                            if skipped_count > 0
-                            else ""
-                        )
-                    )
-                elif skipped_count > 0:
-                    logger.info(
-                        f"📦 [缓存拼接] 所有 {skipped_count} 条缓存消息都已在历史中，无需拼接"
-                    )
-
-            # ========== 4. 按时间排序并截断 ==========
-            history.sort(
-                key=lambda m: (
-                    m.timestamp if hasattr(m, "timestamp") and m.timestamp else 0
-                )
+            requested = int(max_messages)
+        except (ValueError, TypeError, OverflowError):
+            requested = -1
+        if not chat_id or requested == 0:
+            return []
+        limit = min(requested, 500) if requested > 0 else 500
+        cutoff = ContextManager.get_history_cutoff(chat_id)
+        history_record.note_receiver(unified_msg_origin, bot_id)
+        history = []
+        try:
+            history = await ContextManager._read_conversation_messages(
+                context, unified_msg_origin, platform_name, is_private,
+                chat_id, bot_id, limit, cutoff,
             )
-
-            if len(history) > effective_limit:
-                history = history[-effective_limit:]
-
-            return history
-
-        except Exception as e:
-            logger.error(f"[上下文管理器] 获取历史消息失败: {e}")
-            return cached_messages or []
+        except Exception as exc:
+            logger.warning(f"[上下文管理器] 读取当前对话失败: {exc}")
+        if not history:
+            try:
+                history = await ContextManager._read_platform_messages(
+                    context, unified_msg_origin, platform_name, platform_id,
+                    is_private, chat_id, bot_id, limit, cutoff, current_row_id,
+                )
+            except Exception as exc:
+                logger.warning(f"[上下文管理器] 读取平台历史失败: {exc}")
+        if not history and ContextManager._is_custom_storage_enabled():
+            history = [
+                msg for msg in ContextManager.get_history_messages_by_params(
+                    platform_name, is_private, chat_id, limit
+                )
+                if history_record.epoch(getattr(msg, "timestamp", None)) >= cutoff
+            ]
+        if cached_messages:
+            history, _ = history_record.combine(history, cached_messages)
+        return ContextManager._after_cutoff(history, chat_id)[-limit:]
 
     @staticmethod
     async def format_context_for_ai(
@@ -1402,6 +1444,7 @@ class ContextManager:
         include_sender_info: bool = True,
         window_buffered_messages: list = None,
         poke_notice: str = "",
+        include_environment_info: bool = False,
     ) -> str:
         """
         将历史消息格式化为AI可理解的文本
@@ -1425,7 +1468,8 @@ class ContextManager:
                 if include_sender_info:
                     formatted_parts.append(
                         f"=== 历史消息上下文 ===\n"
-                        f"[重要提示] 以下每条历史消息均已标注发送者的名字和用户ID（格式：名字(ID:用户ID): 消息内容）。\n"
+                        f"[重要提示] 以下每条历史消息均用大括号 {{{{...}}}} 包裹，一条消息一个花括号（左大括号独占一行，右大括号独占一行）。\n"
+                        f"已知身份的消息标注发送者的名字和用户ID（格式：名字(ID:用户ID): 消息内容）。\n"
                         f"其中 ID 为 {bot_id} 的消息是【你自己之前发出的回复】（前缀标有「【禁止重复-你的历史回复】」），你已经说过这些话了，绝对不能再重复相同或相似的内容。\n"
                         f"其余 ID 的消息是【其他用户发送的消息】，是别人说的话，不是你说的。\n"
                         f"群聊中可能有多个不同用户的发言，请仔细识别每条消息的发送者 ID，准确区分是谁在说话，不要混淆。"
@@ -1433,7 +1477,8 @@ class ContextManager:
                 else:
                     formatted_parts.append(
                         "=== 历史消息上下文 ===\n"
-                        "[重要提示] 以下历史消息中，前缀标有「【禁止重复-你的历史回复】」的消息是【你自己之前发出的回复】，你已经说过这些话了，绝对不能再重复。\n"
+                        "[重要提示] 以下历史消息中，每条消息均用大括号 { } 包裹以明确边界（左大括号独占一行，右大括号独占一行）。\n"
+                        "前缀标有「【禁止重复-你的历史回复】」的消息是【你自己之前发出的回复】，你已经说过这些话了，绝对不能再重复。\n"
                         "其余消息均为【其他用户发送的消息】，是别人说的话，不是你说的。请仔细区分。"
                     )
 
@@ -1472,7 +1517,7 @@ class ContextManager:
                     # 获取消息时间（如果需要）
                     time_str = ""
                     if include_timestamp:
-                        time_str = "未知时间"
+                        time_str = ""
                         if hasattr(msg, "timestamp") and msg.timestamp:
                             try:
                                 dt = datetime.fromtimestamp(msg.timestamp)
@@ -1506,10 +1551,11 @@ class ContextManager:
 
                     # 格式化消息（根据配置决定格式）
                     # 构建消息前缀部分
+                    has_time, has_sender = history_record.existing_prefixes(message_content, sender_id)
                     prefix_parts = []
 
                     # 添加时间戳（如果启用，且不是bot自己的消息，避免AI模仿时间戳格式）
-                    if include_timestamp and time_str and not is_bot:
+                    if include_timestamp and time_str and not is_bot and not has_time:
                         prefix_parts.append(f"[{time_str}]")
 
                     # 添加发送者信息（如果启用）
@@ -1521,7 +1567,25 @@ class ContextManager:
                             )
                         else:
                             # 其他用户的消息
-                            prefix_parts.append(f"{sender_name}(ID:{sender_id}):")
+                            env_tag = ""
+                            if include_environment_info:
+                                try:
+                                    gid = str(getattr(msg, "group_id", "") or "")
+                                    if gid:
+                                        gname = ""
+                                        grp = getattr(msg, "group", None)
+                                        if grp:
+                                            gn = getattr(grp, "group_name", None)
+                                            if gn and str(gn).strip():
+                                                gname = str(gn).strip()
+                                        env_tag = f" [环境: {gname or '[未知群名]'}(ID:{gid})]"
+                                except Exception:
+                                    pass
+                            if not has_sender:
+                                if sender_id != "unknown":
+                                    prefix_parts.append(f"{sender_name}(ID:{sender_id}){env_tag}:")
+                                elif sender_name != "未知用户":
+                                    prefix_parts.append(f"{sender_name}{env_tag}:")
                     else:
                         # 不包含发送者信息时，仍需要区分bot自己的消息
                         if is_bot:
@@ -1529,13 +1593,17 @@ class ContextManager:
 
                     # 组合完整消息
                     if prefix_parts:
-                        formatted_msg = " ".join(prefix_parts) + " " + message_content
+                        if is_bot:
+                            # AI自己的消息：前缀独占一行，正文换行后开始
+                            formatted_msg = " ".join(prefix_parts) + "\n" + message_content
+                        else:
+                            formatted_msg = " ".join(prefix_parts) + " " + message_content
                     else:
                         formatted_msg = message_content
 
                     # 检测是否为缓存消息（未被回复的近期消息），通过 message_id 前缀判断
                     # cached_astrbot_messages 在合并时 message_id 被设为 f"cached_{timestamp}"
-                    is_cached_msg = (
+                    is_cached_msg = getattr(msg, "_chatplus_pending", False) or (
                         hasattr(msg, "message_id")
                         and msg.message_id
                         and str(msg.message_id).startswith("cached_")
@@ -1543,6 +1611,7 @@ class ContextManager:
                     if is_cached_msg:
                         formatted_msg = "【📦近期未回复】 " + formatted_msg
 
+                    formatted_msg = "{\n" + formatted_msg + "\n}"
                     formatted_parts.append(formatted_msg)
 
                 formatted_parts.append("")  # 空行分隔
@@ -1559,7 +1628,7 @@ class ContextManager:
             )
             formatted_parts.append("=" * 60)
             safe_current_message = ContextManager._content_to_safe_text(current_message)
-            formatted_parts.append(safe_current_message)
+            formatted_parts.append("{\n" + safe_current_message + "\n}")
             formatted_parts.append("=" * 60)
             formatted_parts.append("")  # 额外空行，增强视觉隔离
 
@@ -1593,6 +1662,7 @@ class ContextManager:
                                 wb_msg.get("mention_info"),
                                 wb_msg.get("is_at_all_message", False),
                                 wb_msg.get("persistent_poke_event_text", ""),
+                                wb_msg.get("poke_trace_text", ""),
                             )
                         )
 
@@ -1620,11 +1690,21 @@ class ContextManager:
                                     pass
 
                         if include_sender_info:
+                            wb_env_tag = ""
+                            if include_environment_info:
+                                wb_gid = wb_msg.get("group_id") or ""
+                                if wb_gid:
+                                    wb_gname = wb_msg.get("group_name") or ""
+                                    wb_env_tag = f" [环境: {wb_gname or '[未知群名]'}(ID:{wb_gid})]"
+                            wb_role_tag = ""
+                            wb_role = str(wb_msg.get("group_role") or "").strip()
+                            if wb_role:
+                                wb_role_tag = f"[{wb_role}]"
                             formatted_parts.append(
-                                f"{wb_time_str}{wb_sender_name}(ID:{wb_sender_id}): {wb_content}"
+                                "{\n" + f"{wb_time_str}{wb_sender_name}(ID:{wb_sender_id}){wb_env_tag}{wb_role_tag}: {wb_content}" + "\n}"
                             )
                         else:
-                            formatted_parts.append(f"{wb_time_str}{wb_content}")
+                            formatted_parts.append("{\n" + f"{wb_time_str}{wb_content}" + "\n}")
 
                     formatted_parts.append("--- 以上为紧接着的追加消息 ---")
 
@@ -1695,7 +1775,7 @@ class ContextManager:
 
             # 🔧 修复：更强的清理，确保所有系统提示词被移除
             cleaned_message = MessageCleaner.clean_message(message_text)
-            if not cleaned_message:
+            if cleaned_message == "":
                 # 如果清理后为空，使用原消息
                 cleaned_message = message_text
 
@@ -1855,7 +1935,7 @@ class ContextManager:
             # 获取平台和聊天信息
             platform_name = event.get_platform_name()
             is_private = event.is_private_chat()
-            chat_id = event.get_group_id() if not is_private else event.get_sender_id()
+            chat_id = state_id(event)
 
             if not chat_id:
                 logger.warning("无法获取聊天ID,跳过消息保存")
@@ -1872,18 +1952,16 @@ class ContextManager:
                     user_msg_dict = {
                         "message_str": cleaned_message,
                         "platform_name": platform_name,
-                        "timestamp": int(
-                            ContextManager._get_event_message_timestamp(event)
-                        ),
+                        "timestamp": ContextManager._get_event_message_timestamp(event),
                         "type": MessageType.GROUP_MESSAGE.value
                         if not is_private
                         else MessageType.FRIEND_MESSAGE.value,
-                        "group_id": chat_id if not is_private else None,
+                        "group_id": raw_id(chat_id) if not is_private else None,
                         "self_id": event.get_self_id(),
                         "session_id": event.session_id
                         if hasattr(event, "session_id")
-                        else chat_id,
-                        "message_id": f"user_{int(datetime.now().timestamp())}",
+                        else raw_id(chat_id),
+                        "message_id": source_id(event),
                         "sender": {
                             "user_id": event.get_sender_id(),
                             "nickname": event.get_sender_name() or "未知用户",
@@ -1919,7 +1997,7 @@ class ContextManager:
 
             # 保存到官方历史管理器（platform_message_history表）
             # 注意：这个表和conversation不同，是用于平台消息记录的
-            if context:
+            if context and not ContextManager.uses_native_group_history(context, is_private):
                 try:
                     # 获取消息链并转换为dict格式，确保JSON可序列化
                     message_chain_dict = []
@@ -1979,7 +2057,7 @@ class ContextManager:
                     # 调用官方历史管理器保存
                     await context.message_history_manager.insert(
                         platform_id=event.get_platform_id(),
-                        user_id=chat_id,
+                        user_id=raw_id(chat_id),
                         content=message_chain_dict,
                         sender_id=event.get_sender_id(),
                         sender_name=event.get_sender_name() or "未知用户",
@@ -2029,7 +2107,7 @@ class ContextManager:
 
             # 🔧 修复：更强的清理，确保所有系统提示词被移除
             cleaned_message = MessageCleaner.clean_message(bot_message_text)
-            if not cleaned_message:
+            if cleaned_message == "":
                 # 如果清理后为空，使用原消息
                 cleaned_message = bot_message_text
 
@@ -2187,7 +2265,7 @@ class ContextManager:
             # 获取平台和聊天信息
             platform_name = event.get_platform_name()
             is_private = event.is_private_chat()
-            chat_id = event.get_group_id() if not is_private else event.get_sender_id()
+            chat_id = state_id(event)
 
             if not chat_id:
                 logger.warning("无法获取聊天ID,跳过消息保存")
@@ -2203,10 +2281,9 @@ class ContextManager:
                     # 尝试获取机器人的真实昵称
                     bot_nickname = "AI"
                     try:
-                        if hasattr(event, "get_self_name") and callable(
-                            event.get_self_name
-                        ):
-                            bot_nickname = event.get_self_name() or "AI"
+                        _resolved_name = await IdentityPromptBuilder.resolve_self_name_async(event)
+                        if _resolved_name:
+                            bot_nickname = _resolved_name
                     except Exception:
                         pass
 
@@ -2214,16 +2291,16 @@ class ContextManager:
                     bot_msg_dict = {
                         "message_str": cleaned_message,
                         "platform_name": platform_name,
-                        "timestamp": int(datetime.now().timestamp()),
+                        "timestamp": time.time(),
                         "type": MessageType.GROUP_MESSAGE.value
                         if not is_private
                         else MessageType.FRIEND_MESSAGE.value,
-                        "group_id": chat_id if not is_private else None,
+                        "group_id": raw_id(chat_id) if not is_private else None,
                         "self_id": event.get_self_id(),
                         "session_id": event.session_id
                         if hasattr(event, "session_id")
-                        else chat_id,
-                        "message_id": f"bot_{int(datetime.now().timestamp())}",
+                        else raw_id(chat_id),
+                        "message_id": "bot_" + secrets.token_hex(16),
                         "sender": {
                             "user_id": event.get_self_id(),
                             "nickname": bot_nickname,
@@ -2259,7 +2336,7 @@ class ContextManager:
 
             # 保存到官方历史管理器（platform_message_history表）
             # 注意：这个表和conversation不同，是用于平台消息记录的
-            if context:
+            if context and not ContextManager.uses_native_group_history(context, is_private):
                 try:
                     # 从event的result中获取消息链
                     result = event.get_result()
@@ -2319,7 +2396,7 @@ class ContextManager:
                     # 调用官方历史管理器保存
                     await context.message_history_manager.insert(
                         platform_id=event.get_platform_id(),
-                        user_id=chat_id,
+                        user_id=raw_id(chat_id),
                         content=message_chain_dict,
                         sender_id=event.get_self_id(),
                         sender_name="AstrBot",
@@ -2375,7 +2452,7 @@ class ContextManager:
 
             # 🔧 修复：更强的清理，确保所有系统提示词被移除
             cleaned_message = MessageCleaner.clean_message(bot_message_text)
-            if not cleaned_message:
+            if cleaned_message == "":
                 # 如果清理后为空，使用原消息
                 cleaned_message = bot_message_text
 
@@ -2471,14 +2548,14 @@ class ContextManager:
                     bot_msg_dict = {
                         "message_str": cleaned_message,
                         "platform_name": platform_name,
-                        "timestamp": int(datetime.now().timestamp()),
+                        "timestamp": time.time(),
                         "type": MessageType.GROUP_MESSAGE.value
                         if not is_private
                         else MessageType.FRIEND_MESSAGE.value,
-                        "group_id": chat_id if not is_private else None,
+                        "group_id": raw_id(chat_id) if not is_private else None,
                         "self_id": self_id,
-                        "session_id": chat_id,
-                        "message_id": f"bot_{int(datetime.now().timestamp())}",
+                        "session_id": raw_id(chat_id),
+                        "message_id": "bot_" + secrets.token_hex(16),
                         "sender": {
                             "user_id": self_id,
                             "nickname": "AI",
@@ -2519,7 +2596,7 @@ class ContextManager:
 
             # 保存到官方历史管理器（platform_message_history表）
             # 与 save_bot_message 保持一致
-            if context and platform_id:
+            if context and platform_id and not ContextManager.uses_native_group_history(context, is_private):
                 try:
                     # 构造消息链字典（与 save_bot_message 保持一致）
                     message_chain_dict = [
@@ -2529,7 +2606,7 @@ class ContextManager:
                     # 调用官方历史管理器保存
                     await context.message_history_manager.insert(
                         platform_id=platform_id,
-                        user_id=chat_id,
+                        user_id=raw_id(chat_id),
                         content=message_chain_dict,
                         sender_id=self_id,
                         sender_name="AstrBot",
@@ -2553,6 +2630,7 @@ class ContextManager:
             return False
 
     @staticmethod
+    @history_record.serialize_save
     async def save_to_official_conversation(
         event: AstrMessageEvent, user_message: str, bot_message: str, context: "Context"
     ) -> bool:
@@ -2587,13 +2665,8 @@ class ContextManager:
                         f"[官方保存] 会话 {unified_msg_origin} 没有对话，创建新对话"
                     )
                 # 获取群名作为标题
-                chat_id = (
-                    event.get_group_id()
-                    if not event.is_private_chat()
-                    else event.get_sender_id()
-                )
                 title = (
-                    f"群聊 {chat_id}"
+                    f"群聊 {event.get_group_id()}"
                     if not event.is_private_chat()
                     else f"私聊 {event.get_sender_name()}"
                 )
@@ -2618,17 +2691,21 @@ class ContextManager:
             )
 
             # 5. 构建完整的历史列表（包含已有历史+新消息）
-            if conversation and conversation.content:
-                history_list = conversation.content
-            else:
-                history_list = []
+            history_list = history_record.read_history(conversation, unified_msg_origin)
 
             if DEBUG_MODE:
                 logger.info(f"[官方保存] 当前对话有 {len(history_list)} 条历史消息")
 
             # 6. 添加用户消息和AI回复
-            history_list.append({"role": "user", "content": user_message})
-            history_list.append({"role": "assistant", "content": bot_message})
+            history_list.append(history_record.entry(
+                "user", user_message, ContextManager._get_event_message_timestamp(event),
+                message_id=source_id(event), sender_id=event.get_sender_id(),
+                sender_name=event.get_sender_name(), self_id=event.get_self_id(),
+            ))
+            history_list.append(history_record.entry(
+                "assistant", bot_message, time.time(), message_id="bot_" + source_id(event),
+                self_id=event.get_self_id(),
+            ))
 
             if DEBUG_MODE:
                 logger.info(
@@ -2637,7 +2714,8 @@ class ContextManager:
 
             # 7. 使用官方API保存（参考旧插件的成功方法）
             success = await ContextManager._try_official_save(
-                cm, unified_msg_origin, curr_cid, history_list
+                cm, unified_msg_origin, curr_cid, history_list,
+                expected_revision=getattr(conversation, "revision", None),
             )
 
             if success:
@@ -2655,119 +2733,44 @@ class ContextManager:
 
     @staticmethod
     async def _try_official_save(
-        cm, unified_msg_origin: str, conversation_id: str, history_list: list
+        cm, unified_msg_origin: str, conversation_id: str, history_list: list,
+        *, expected_revision=None,
     ) -> bool:
-        """
-        尝试多种方法保存到官方对话管理器
-
-        Args:
-            cm: conversation_manager对象
-            unified_msg_origin: 会话来源标识
-            conversation_id: 对话ID
-            history_list: 历史消息列表
-
-        Returns:
-            是否成功
-        """
+        """使用平台公开的列表写入接口。遇到异常不能改用 JSON 字符串重复提交。"""
         try:
-            # 扩展的方法列表（完全按照旧插件）
-            methods = [
-                "update_conversation",  # 这是正确的主要保存方法
-                "update_conversation_history",
-                "set_conversation_history",
-                "save_conversation_history",
-                "save_history",
-                # 追加式候选
-                "append_conversation_history",
-                "append_history",
-                "add_conversation_history",
-                "add_history",
-                # 新增更多可能的API方法
-                "update_history",
-                "set_history",
-                "store_conversation_history",
-                "store_history",
-                "record_conversation_history",
-                "record_history",
-            ]
-
-            # 记录可用方法
-            try:
-                cm_type = type(cm).__name__
-                available = [m for m in methods if hasattr(cm, m)]
-                if DEBUG_MODE:
-                    logger.info(
-                        f"[官方保存] CM类型={cm_type}, 对话ID={conversation_id}, 消息数={len(history_list)}"
-                    )
-                    logger.info(f"[官方保存] 可用方法: {available}")
-                    logger.info(f"[官方保存] unified_msg_origin: {unified_msg_origin}")
-            except Exception as e:
-                logger.warning(f"[官方保存] 记录CM信息失败: {e}")
-
-            # 优先尝试以列表直接保存（按照旧插件的方式）
-            for m in methods:
-                if hasattr(cm, m):
-                    # 尝试位置参数+列表
-                    try:
-                        if DEBUG_MODE:
-                            logger.info(
-                                f"[官方保存] >>> 尝试 {m} 使用列表参数，历史长度={len(history_list)}"
-                            )
-                        await getattr(cm, m)(
-                            unified_msg_origin, conversation_id, history_list
-                        )
-
-                        logger.info(f"✅ [官方保存] {m} 成功（列表）")
-
-                        # 验证是否真的保存成功
-                        try:
-                            verification = await cm.get_conversation(
-                                unified_msg_origin, conversation_id
-                            )
-                            if verification:
-                                if DEBUG_MODE:
-                                    logger.info(
-                                        f"✅ [官方保存] 验证成功：对话存在，ID={conversation_id}"
-                                    )
-                            else:
-                                logger.warning(
-                                    "[官方保存] 验证失败：无法获取刚保存的对话"
-                                )
-                        except Exception as ve:
-                            logger.warning(f"[官方保存] 验证检查失败: {ve}")
-
-                        return True
-                    except TypeError as te:
-                        # 参数类型不匹配，尝试字符串格式
-                        if DEBUG_MODE:
-                            logger.info(f"[官方保存] {m} 列表参数类型不匹配: {te}")
-                    except Exception as e:
-                        logger.warning(f"[官方保存] {m}（列表）失败: {e}")
-
-                    # 尝试字符串格式
-                    try:
-                        history_str = json.dumps(history_list, ensure_ascii=False)
-                        if DEBUG_MODE:
-                            logger.info(
-                                f"[官方保存] >>> 尝试 {m} 使用字符串参数，长度={len(history_str)}"
-                            )
-                        await getattr(cm, m)(
-                            unified_msg_origin, conversation_id, history_str
-                        )
-
-                        logger.info(f"✅ [官方保存] {m} 成功（字符串）")
-                        return True
-                    except Exception as e2:
-                        logger.warning(f"[官方保存] {m}（字符串）失败: {e2}")
-
-            logger.error("❌ [官方保存] 所有保存方法均失败！消息可能未保存到官方系统！")
-            return False
-
-        except Exception as e:
-            logger.error(f"[官方保存] 尝试官方持久化时发生严重异常: {e}", exc_info=True)
+            if await cm.get_curr_conversation_id(unified_msg_origin) != conversation_id:
+                logger.warning("[官方保存] 当前对话已切换，未覆盖历史")
+                return False
+            create_writer = getattr(cm, "create_event_writer", None)
+            if expected_revision is not None and callable(create_writer):
+                # 平台在提交时原子检查原版本，也验证 conversation_id 的 UMO 归属。
+                writer = await create_writer(
+                    conversation_id,
+                    unified_msg_origin=unified_msg_origin,
+                    expected_revision=expected_revision,
+                    link_display=False,
+                )
+                await writer.save_history(history_list, origin="plugin")
+                return True
+            if expected_revision is not None:
+                latest = await cm.get_conversation(
+                    unified_msg_origin=unified_msg_origin, conversation_id=conversation_id
+                )
+                if getattr(latest, "revision", None) != expected_revision:
+                    logger.warning("[官方保存] 对话已在其他处理流程中更新，未覆盖历史")
+                    return False
+            await cm.update_conversation(
+                unified_msg_origin=unified_msg_origin,
+                conversation_id=conversation_id,
+                history=history_list,
+            )
+            return True
+        except Exception as exc:
+            logger.error(f"[官方保存] 平台历史写入失败: {exc}")
             return False
 
     @staticmethod
+    @history_record.serialize_save
     async def flush_cached_messages_by_params(
         platform_name: str,
         is_private: bool,
@@ -2810,8 +2813,33 @@ class ContextManager:
                 return True
 
             # 按消息原始时间戳升序排列，保证写入历史的顺序正确
+            cm = context.conversation_manager
+            curr_cid = await cm.get_curr_conversation_id(unified_msg_origin)
+            if not curr_cid:
+                title = f"群聊 {raw_id(chat_id)}" if not is_private else f"私聊 {chat_id}"
+                curr_cid = await cm.new_conversation(
+                    unified_msg_origin=unified_msg_origin,
+                    platform_id=platform_id,
+                    title=title,
+                    content=[],
+                )
+
+            if not curr_cid:
+                logger.warning(f"[冷群转正] 无法获取或创建对话ID: {unified_msg_origin}")
+                return False
+
+            conversation = await cm.get_conversation(
+                unified_msg_origin=unified_msg_origin, conversation_id=curr_cid
+            )
+            history_list = history_record.read_history(conversation, unified_msg_origin)
+            normalized_cached_messages = history_record.unseen_cache(
+                history_record.own_records(history_list, unified_msg_origin, self_id),
+                normalized_cached_messages,
+            )
+            if not normalized_cached_messages:
+                return True
             normalized_cached_messages.sort(
-                key=lambda m: m.get("message_timestamp") or m.get("timestamp", 0)
+                key=lambda m: history_record.epoch(m.get("message_timestamp") or m.get("timestamp"))
             )
 
             if ContextManager._is_custom_storage_enabled():
@@ -2822,16 +2850,14 @@ class ContextManager:
                     loop = asyncio.get_event_loop()
                     for cached_msg in normalized_cached_messages:
                         msg_content = cached_msg.get("content", "")
-                        if not msg_content:
+                        if msg_content == "":
                             continue
                         # 使用缓存中保存的原始发送者信息，与普通转正路径一致
                         real_sender_id = cached_msg.get("sender_id") or "unknown"
                         real_sender_name = cached_msg.get("sender_name") or "未知用户"
                         # 使用消息原始时间戳（而不是当前时间）
-                        real_timestamp = int(
-                            cached_msg.get("message_timestamp")
-                            or cached_msg.get("timestamp")
-                            or datetime.now().timestamp()
+                        real_timestamp = history_record.epoch(
+                            cached_msg.get("message_timestamp") or cached_msg.get("timestamp")
                         )
                         user_msg_dict = {
                             "message_str": msg_content,
@@ -2840,13 +2866,10 @@ class ContextManager:
                             "type": MessageType.GROUP_MESSAGE.value
                             if not is_private
                             else MessageType.FRIEND_MESSAGE.value,
-                            "group_id": chat_id if not is_private else None,
+                            "group_id": raw_id(chat_id) if not is_private else None,
                             "self_id": self_id,
                             "session_id": unified_msg_origin,
-                            "message_id": cached_msg.get(
-                                "message_id",
-                                f"idle_flush_{int(time.time() * 1000)}",
-                            ),
+                            "message_id": history_record.record_id(cached_msg),
                             "sender": {
                                 "user_id": real_sender_id,
                                 "nickname": real_sender_name,
@@ -2874,21 +2897,26 @@ class ContextManager:
             # ========== 保存到官方 platform_message_history ==========
             # 冷群转正也需要写入此表，确保 Web Chat UI 可展示这些消息
             # 与 save_user_message (line 1901) 保持一致的参数模式
-            if context and platform_id:
+            if context and platform_id and not ContextManager.uses_native_group_history(context, is_private):
                 for cached_msg in normalized_cached_messages:
                     try:
                         msg_content = cached_msg.get("content", "")
-                        if not msg_content:
+                        if msg_content == "":
                             continue
-                        message_chain_dict = [
-                            {"type": "text", "data": {"text": msg_content}}
-                        ]
-                        await context.message_history_manager.insert(
+                        message_chain_dict = (
+                            ContextManager._build_platform_history_content(
+                                msg_content, cached_msg.get("image_urls", [])
+                            )
+                        )
+                        await ContextManager.insert_platform_history_for_cache_message(
+                            context=context,
                             platform_id=platform_id,
-                            user_id=chat_id,
+                            user_id=raw_id(chat_id),
                             content=message_chain_dict,
                             sender_id=cached_msg.get("sender_id", "unknown"),
                             sender_name=cached_msg.get("sender_name", "未知用户"),
+                            message_id=history_record.record_id(cached_msg),
+                            log_prefix="冷群转正",
                         )
                         if DEBUG_MODE:
                             logger.info(
@@ -2902,94 +2930,34 @@ class ContextManager:
                             f"(sender={cached_msg.get('sender_name')}): {e}"
                         )
 
-            cm = context.conversation_manager
-            curr_cid = await cm.get_curr_conversation_id(unified_msg_origin)
-            if not curr_cid:
-                title = f"群聊 {chat_id}" if not is_private else f"私聊 {chat_id}"
-                curr_cid = await cm.new_conversation(
-                    unified_msg_origin=unified_msg_origin,
-                    platform_id=platform_id,
-                    title=title,
-                    content=[],
-                )
-
-            if not curr_cid:
-                logger.warning(f"[冷群转正] 无法获取或创建对话ID: {unified_msg_origin}")
-                return False
-
-            conversation = await cm.get_conversation(
-                unified_msg_origin=unified_msg_origin, conversation_id=curr_cid
-            )
-            if conversation and conversation.history:
-                try:
-                    history_list = json.loads(conversation.history)
-                except (json.JSONDecodeError, TypeError):
-                    history_list = []
-            else:
-                history_list = []
-
-            def make_content_hashable(content):
-                if isinstance(content, list):
-                    return json.dumps(content, ensure_ascii=False, sort_keys=True)
-                return content
-
-            existing_contents = set()
-            for history_msg in history_list:
-                if isinstance(history_msg, dict) and "content" in history_msg:
-                    try:
-                        existing_contents.add(
-                            make_content_hashable(history_msg["content"])
-                        )
-                    except (TypeError, ValueError):
-                        continue
-
-            added_count = 0
-            for cached_msg in normalized_cached_messages:
-                try:
-                    hashable_content = make_content_hashable(cached_msg["content"])
-                except (TypeError, ValueError):
-                    hashable_content = None
-
-                if (
-                    hashable_content is not None
-                    and hashable_content in existing_contents
-                ):
-                    continue
-
+            def build_cached_history_content(cached_msg):
                 cached_image_urls = cached_msg.get("image_urls", [])
                 if cached_image_urls:
-                    multimodal_content = []
-                    if cached_msg["content"]:
-                        multimodal_content.append(
-                            {"type": "text", "text": cached_msg["content"]}
-                        )
-                    for img_url in cached_image_urls:
-                        if img_url:
-                            multimodal_content.append(
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": img_url},
-                                }
-                            )
-                    history_list.append({"role": "user", "content": multimodal_content})
-                else:
-                    history_list.append(
-                        {"role": "user", "content": cached_msg["content"]}
+                    return ContextManager._build_multimodal_conversation_content(
+                        cached_msg["content"], cached_image_urls
                     )
+                return cached_msg["content"]
 
-                if hashable_content is not None:
-                    existing_contents.add(hashable_content)
-                added_count += 1
+            added_count = len(normalized_cached_messages)
+            for cached_msg in normalized_cached_messages:
+                history_list.append(history_record.cache_entry(
+                    cached_msg, build_cached_history_content(cached_msg), self_id=self_id
+                ))
 
             MAX_HISTORY_LENGTH = 150
             if len(history_list) > MAX_HISTORY_LENGTH:
-                history_list = history_list[-MAX_HISTORY_LENGTH:]
+                history_list = history_record.limit_records(
+                    history_list, MAX_HISTORY_LENGTH, unified_msg_origin, self_id
+                )
 
             success = await ContextManager._try_official_save(
-                cm, unified_msg_origin, curr_cid, history_list
+                cm, unified_msg_origin, curr_cid, history_list,
+                expected_revision=getattr(conversation, "revision", None),
             )
             if success:
-                parts = ["platform_message_history", "conversations"]
+                parts = ["conversations"]
+                if platform_id and not ContextManager.uses_native_group_history(context, is_private):
+                    parts.append("platform_message_history")
                 if ContextManager._is_custom_storage_enabled():
                     parts.append("自定义存储")
                 dest = "+".join(parts)
@@ -3003,13 +2971,15 @@ class ContextManager:
             return False
 
     @staticmethod
+    @history_record.serialize_save
     async def save_to_official_conversation_with_cache(
         event: AstrMessageEvent,
         cached_messages: list,
-        user_message: str,
-        bot_message: str,
+        user_message: Optional[str],
+        bot_message: Optional[str],
         context: "Context",
         save_kind: str = "normal",
+        user_image_urls: list = None,
     ) -> bool:
         """
         保存到官方对话系统 + 自定义存储，支持缓存转正
@@ -3026,6 +2996,7 @@ class ContextManager:
             bot_message: AI回复
             context: Context对象
             save_kind: 保存类型（"normal" 普通 / "poke_event" 戳一戳事件）
+            user_image_urls: 当前用户消息的图片URL列表（多模态直传时写入conversation）
 
         Returns:
             是否成功
@@ -3035,7 +3006,7 @@ class ContextManager:
             from .message_cleaner import MessageCleaner
 
             # 清理消息，确保不包含系统提示词
-            if user_message:
+            if user_message is not None and user_message != "":
                 user_message = (
                     MessageCleaner.clean_message(user_message) or user_message
                 )
@@ -3054,7 +3025,7 @@ class ContextManager:
                                 MessageCleaner.clean_message(original_content)
                                 or original_content
                             )
-                        if cleaned_content:
+                        if cleaned_content != "":
                             msg["content"] = cleaned_content
 
             # 1. 获取unified_msg_origin（会话标识）
@@ -3062,7 +3033,7 @@ class ContextManager:
             platform_id = event.get_platform_id()
             platform_name = event.get_platform_name()
             is_private = event.is_private_chat()
-            chat_id = event.get_group_id() if not is_private else event.get_sender_id()
+            chat_id = state_id(event)
             if DEBUG_MODE:
                 log_prefix = (
                     "[官方保存+戳一戳事件]"
@@ -3071,8 +3042,8 @@ class ContextManager:
                 )
                 logger.info(f"========== {log_prefix} 开始保存 ==========")
                 logger.info(f"{log_prefix} unified_msg_origin: {unified_msg_origin}")
-                logger.info(f"{log_prefix} 缓存消息: {len(cached_messages)} 条")
-                logger.info(f"{log_prefix} 用户消息长度: {len(user_message)} 字符")
+                logger.info(f"{log_prefix} 缓存消息: {len(cached_messages or [])} 条")
+                logger.info(f"{log_prefix} 用户消息长度: {len(user_message or '')} 字符")
                 if bot_message is not None:
                     logger.info(f"{log_prefix} AI回复长度: {len(bot_message)} 字符")
                 else:
@@ -3096,13 +3067,8 @@ class ContextManager:
                         f"[官方保存+缓存转正] ❗ 会话 {unified_msg_origin} 没有对话，准备创建新对话"
                     )
                 # 获取群名作为标题
-                chat_id = (
-                    event.get_group_id()
-                    if not event.is_private_chat()
-                    else event.get_sender_id()
-                )
                 title = (
-                    f"群聊 {chat_id}"
+                    f"群聊 {event.get_group_id()}"
                     if not event.is_private_chat()
                     else f"私聊 {event.get_sender_name()}"
                 )
@@ -3161,21 +3127,52 @@ class ContextManager:
                 conversation = None
 
             # 5. 构建完整的历史列表
-            if conversation and conversation.history:
-                # history是JSON字符串，需要解析
-                try:
-                    history_list = json.loads(conversation.history)
-                    if DEBUG_MODE:
-                        logger.info(
-                            f"[官方保存+缓存转正] 解析历史记录成功: {len(history_list)} 条"
-                        )
-                except (json.JSONDecodeError, TypeError) as parse_err:
-                    logger.warning(f"[官方保存+缓存转正] 解析历史记录失败: {parse_err}")
-                    history_list = []
-            else:
-                if DEBUG_MODE:
-                    logger.info("[官方保存+缓存转正] 对话历史为空，从头开始")
-                history_list = []
+            history_list = history_record.read_history(conversation, unified_msg_origin)
+            # 仅同一来源重试去重。同秒、同文的不同消息必须分别保存。
+            self_id = event.get_self_id()
+            own = history_record.own_records(history_list, unified_msg_origin, self_id)
+            seen_ids = {history_record.record_id(item) for item in own}
+            cached_messages = history_record.unseen_cache(own, cached_messages)
+            current_id = source_id(event) if user_message or bot_message else ""
+            reply_id = (
+                "poke_" + secrets.token_hex(16)
+                if save_kind == "poke_event"
+                else "bot_" + current_id
+            )
+            if current_id in seen_ids:
+                user_message = None
+            if reply_id in seen_ids:
+                bot_message = None
+            if user_message:
+                cached_messages = [
+                    item for item in cached_messages
+                    if history_record.record_id(item) != current_id
+                ]
+            if not cached_messages and not user_message and not bot_message:
+                return True
+
+            pending_history_messages = []
+            pending_history_seq = 0
+
+            def _queue_history_message(
+                role: str, content, timestamp, *, message_id="", sender_id="", sender_name=""
+            ) -> None:
+                nonlocal pending_history_seq
+                if content == "":
+                    return
+                safe_role = role if role in ("user", "assistant") else "user"
+                pending_history_seq += 1
+                pending_history_messages.append(
+                    {
+                        "timestamp": history_record.epoch(timestamp),
+                        "sequence": pending_history_seq,
+                        "message": history_record.entry(
+                            safe_role, content, timestamp,
+                            message_id=message_id, sender_id=sender_id, sender_name=sender_name,
+                            self_id=self_id,
+                        ),
+                    }
+                )
 
             # 6. 添加需要转正的缓存消息（去重）
             cache_converted = 0
@@ -3183,122 +3180,29 @@ class ContextManager:
                 if DEBUG_MODE:
                     logger.info("[官方保存+缓存转正] 开始处理缓存消息转正...")
 
-                # 提取现有历史中的消息内容（用于去重）
-                # 辅助函数：将content转换为可哈希格式
-                def make_content_hashable(content):
-                    """将content转换为可哈希格式，处理多模态消息（list类型）"""
-                    if isinstance(content, list):
-                        # 多模态消息，转为JSON字符串以便哈希
-                        return json.dumps(content, ensure_ascii=False, sort_keys=True)
-                    return content  # 字符串或其他可哈希类型
-
-                existing_contents = set()
-                for msg in history_list:
-                    if isinstance(msg, dict) and "content" in msg:
-                        try:
-                            hashable_content = make_content_hashable(msg["content"])
-                            existing_contents.add(hashable_content)
-                        except (TypeError, ValueError) as e:
-                            # 如果转换失败，记录警告并跳过
-                            if DEBUG_MODE:
-                                logger.warning(
-                                    f"[官方保存+缓存转正] 无法哈希content: {e}"
-                                )
-                            continue
-
-                if DEBUG_MODE:
-                    logger.info(
-                        f"[官方保存+缓存转正] 现有历史内容数: {len(existing_contents)} 条"
-                    )
-
-                # 过滤并添加不重复的缓存消息
-                added_count = 0
-                skipped_count = 0
-                image_count = 0
                 for cached_msg in cached_messages:
-                    if isinstance(cached_msg, dict) and "content" in cached_msg:
-                        try:
-                            hashable_content = make_content_hashable(
-                                cached_msg["content"]
-                            )
-                            if hashable_content not in existing_contents:
-                                # 🔧 修复：支持多模态消息格式（包含图片URL）
-                                # 检查是否有图片URL需要保存
-                                cached_image_urls = cached_msg.get("image_urls", [])
-
-                                if cached_image_urls:
-                                    # 有图片URL，构建多模态消息格式
-                                    # 格式: [{"type": "text", "text": "..."}, {"type": "image_url", "image_url": {"url": "..."}}]
-                                    multimodal_content = []
-
-                                    # 添加文本部分
-                                    if cached_msg["content"]:
-                                        multimodal_content.append(
-                                            {
-                                                "type": "text",
-                                                "text": cached_msg["content"],
-                                            }
-                                        )
-
-                                    # 添加图片URL部分
-                                    for img_url in cached_image_urls:
-                                        if img_url:
-                                            multimodal_content.append(
-                                                {
-                                                    "type": "image_url",
-                                                    "image_url": {"url": img_url},
-                                                }
-                                            )
-
-                                    history_list.append(
-                                        {"role": "user", "content": multimodal_content}
-                                    )
-                                    image_count += len(cached_image_urls)
-
-                                    if DEBUG_MODE:
-                                        logger.info(
-                                            f"[官方保存+缓存转正] 添加多模态消息: 文本+{len(cached_image_urls)}张图片"
-                                        )
-                                else:
-                                    # 无图片URL，使用普通文本格式
-                                    history_list.append(
-                                        {
-                                            "role": "user",
-                                            "content": cached_msg["content"],
-                                        }
-                                    )
-
-                                existing_contents.add(
-                                    hashable_content
-                                )  # 避免缓存内部重复
-                                added_count += 1
-                            else:
-                                skipped_count += 1
-                        except (TypeError, ValueError) as e:
-                            # 如果转换失败，仍然添加消息但不做去重
-                            if DEBUG_MODE:
-                                logger.warning(
-                                    f"[官方保存+缓存转正] 缓存消息content转换失败: {e}，仍添加"
-                                )
-                            history_list.append(
-                                {"role": "user", "content": cached_msg["content"]}
-                            )
-                            added_count += 1
-
-                cache_converted = added_count
-                if DEBUG_MODE:
-                    image_info = f", 图片{image_count}张" if image_count > 0 else ""
-                    logger.info(
-                        f"[官方保存+缓存转正] 缓存消息处理完成: 总数={len(cached_messages)}, 添加={added_count}, 跳过(重复)={skipped_count}{image_info}"
+                    content = cached_msg["content"]
+                    if cached_msg.get("image_urls"):
+                        content = ContextManager._build_multimodal_conversation_content(
+                            content, cached_msg["image_urls"]
+                        )
+                    _queue_history_message(
+                        cached_msg.get("role", "user"),
+                        content,
+                        cached_msg.get("message_timestamp") or cached_msg.get("timestamp"),
+                        message_id=history_record.record_id(cached_msg),
+                        sender_id=cached_msg.get("sender_id"),
+                        sender_name=cached_msg.get("sender_name"),
                     )
-            else:
-                if DEBUG_MODE:
-                    logger.info("[官方保存+缓存转正] 无缓存消息需要转正")
+                cache_converted = len(cached_messages)
 
             # ========== 保存缓存消息到官方 platform_message_history ==========
-            # 正常转正路径也需要将缓存消息写入此表，确保 Web Chat UI 可展示
+            # 旧平台在这里补写缓存。新平台自行管理群历史和记录开关。
             # 与冷群转正路径 (flush_cached_messages_by_params) 保持一致
-            if context and platform_id and chat_id and cached_messages:
+            if (
+                context and platform_id and chat_id and cached_messages
+                and not ContextManager.uses_native_group_history(context, is_private)
+            ):
                 for cached_msg in cached_messages:
                     try:
                         if (
@@ -3307,17 +3211,22 @@ class ContextManager:
                         ):
                             continue
                         msg_content = cached_msg.get("content", "")
-                        if not msg_content:
+                        if msg_content == "":
                             continue
-                        message_chain_dict = [
-                            {"type": "text", "data": {"text": msg_content}}
-                        ]
-                        await context.message_history_manager.insert(
+                        message_chain_dict = (
+                            ContextManager._build_platform_history_content(
+                                msg_content, cached_msg.get("image_urls", [])
+                            )
+                        )
+                        await ContextManager.insert_platform_history_for_cache_message(
+                            context=context,
                             platform_id=platform_id,
-                            user_id=chat_id,
+                            user_id=raw_id(chat_id),
                             content=message_chain_dict,
                             sender_id=cached_msg.get("sender_id", "unknown"),
                             sender_name=cached_msg.get("sender_name", "未知用户"),
+                            message_id=history_record.record_id(cached_msg),
+                            log_prefix="官方保存+缓存转正",
                         )
                         if DEBUG_MODE:
                             logger.info(
@@ -3353,27 +3262,22 @@ class ContextManager:
                         if cached_msg.get("role") != "user":
                             continue
                         msg_content = cached_msg.get("content", "")
-                        if not msg_content:
+                        if msg_content == "":
                             continue
                         custom_messages_to_save.append(
                             {
                                 "message_str": msg_content,
                                 "platform_name": platform_name,
-                                "timestamp": int(
-                                    cached_msg.get("message_timestamp")
-                                    or cached_msg.get("timestamp")
-                                    or datetime.now().timestamp()
+                                "timestamp": history_record.epoch(
+                                    cached_msg.get("message_timestamp") or cached_msg.get("timestamp")
                                 ),
                                 "type": MessageType.GROUP_MESSAGE.value
                                 if not is_private
                                 else MessageType.FRIEND_MESSAGE.value,
-                                "group_id": chat_id if not is_private else None,
+                                "group_id": raw_id(chat_id) if not is_private else None,
                                 "self_id": event.get_self_id() if event else "",
                                 "session_id": unified_msg_origin,
-                                "message_id": cached_msg.get(
-                                    "message_id",
-                                    f"cached_{int(time.time() * 1000)}",
-                                ),
+                                "message_id": history_record.record_id(cached_msg),
                                 "sender": {
                                     "user_id": cached_msg.get("sender_id") or "unknown",
                                     "nickname": cached_msg.get("sender_name")
@@ -3383,21 +3287,19 @@ class ContextManager:
                         )
 
                     # 2. 当前用户消息
-                    if user_message:
+                    if user_message is not None and user_message != "":
                         custom_messages_to_save.append(
                             {
                                 "message_str": user_message,
                                 "platform_name": platform_name,
-                                "timestamp": int(
-                                    ContextManager._get_event_message_timestamp(event)
-                                ),
+                                "timestamp": ContextManager._get_event_message_timestamp(event),
                                 "type": MessageType.GROUP_MESSAGE.value
                                 if not is_private
                                 else MessageType.FRIEND_MESSAGE.value,
-                                "group_id": chat_id if not is_private else None,
+                                "group_id": raw_id(chat_id) if not is_private else None,
                                 "self_id": event.get_self_id() if event else "",
                                 "session_id": unified_msg_origin,
-                                "message_id": f"user_{int(datetime.now().timestamp())}",
+                                "message_id": source_id(event),
                                 "sender": {
                                     "user_id": event.get_sender_id(),
                                     "nickname": event.get_sender_name() or "未知用户",
@@ -3406,27 +3308,26 @@ class ContextManager:
                         )
 
                     # 3. AI 回复
-                    if bot_message:
+                    if bot_message is not None and bot_message != "":
                         bot_nickname = "AI"
                         try:
-                            if hasattr(event, "get_self_name") and callable(
-                                event.get_self_name
-                            ):
-                                bot_nickname = event.get_self_name() or "AI"
+                            _resolved_name = await IdentityPromptBuilder.resolve_self_name_async(event)
+                            if _resolved_name:
+                                bot_nickname = _resolved_name
                         except Exception:
                             pass
                         custom_messages_to_save.append(
                             {
                                 "message_str": bot_message,
                                 "platform_name": platform_name,
-                                "timestamp": int(datetime.now().timestamp()),
+                                "timestamp": time.time(),
                                 "type": MessageType.GROUP_MESSAGE.value
                                 if not is_private
                                 else MessageType.FRIEND_MESSAGE.value,
-                                "group_id": chat_id if not is_private else None,
+                                "group_id": raw_id(chat_id) if not is_private else None,
                                 "self_id": event.get_self_id() if event else "",
                                 "session_id": unified_msg_origin,
-                                "message_id": f"bot_{int(datetime.now().timestamp())}",
+                                "message_id": reply_id,
                                 "sender": {
                                     "user_id": event.get_self_id() if event else "",
                                     "nickname": bot_nickname,
@@ -3471,9 +3372,9 @@ class ContextManager:
                                 if isinstance(m, dict) and m.get("role") == "user"
                             )
                             _parts = [f"缓存{_cache_user_cnt}条"]
-                            if user_message:
+                            if user_message is not None and user_message != "":
                                 _parts.append("用户")
-                            if bot_message:
+                            if bot_message is not None and bot_message != "":
                                 _parts.append("AI")
                             logger.info(
                                 f"[官方保存+缓存转正] 已保存 {custom_saved} 条消息到自定义存储"
@@ -3481,11 +3382,23 @@ class ContextManager:
                             )
 
             # 7. 添加当前用户消息（如果有）
-            if user_message:
-                history_list.append({"role": "user", "content": user_message})
+            if user_message is not None and user_message != "":
+                user_content = ContextManager._build_multimodal_conversation_content(
+                    user_message, user_image_urls
+                )
+                _queue_history_message(
+                    "user",
+                    user_content,
+                    ContextManager._get_event_message_timestamp(event),
+                    message_id=current_id,
+                    sender_id=event.get_sender_id(),
+                    sender_name=event.get_sender_name(),
+                )
                 if DEBUG_MODE:
+                    _user_img_cnt = len([u for u in (user_image_urls or []) if u])
                     logger.info(
                         f"[官方保存+缓存转正] 添加用户消息: {user_message[:50]}..."
+                        + (f"（图片{_user_img_cnt}张）" if _user_img_cnt else "")
                     )
             elif DEBUG_MODE:
                 logger.info(
@@ -3493,8 +3406,8 @@ class ContextManager:
                 )
 
             # 8. 添加AI回复（可选）
-            if bot_message:
-                history_list.append({"role": "assistant", "content": bot_message})
+            if bot_message is not None and bot_message != "":
+                _queue_history_message("assistant", bot_message, time.time(), message_id=reply_id)
                 if DEBUG_MODE:
                     logger.info(
                         f"[官方保存+缓存转正] 添加AI回复: {bot_message[:50]}..."
@@ -3502,6 +3415,14 @@ class ContextManager:
             elif DEBUG_MODE:
                 logger.info(
                     "[官方保存+缓存转正] bot_message为空，本次不添加AI回复到历史"
+                )
+
+            if pending_history_messages:
+                pending_history_messages.sort(
+                    key=lambda item: (item["timestamp"], item["sequence"])
+                )
+                history_list.extend(
+                    item["message"] for item in pending_history_messages
                 )
 
             if DEBUG_MODE:
@@ -3514,36 +3435,24 @@ class ContextManager:
             MAX_HISTORY_LENGTH = 150
             if len(history_list) > MAX_HISTORY_LENGTH:
                 original_length = len(history_list)
-                history_list = history_list[-MAX_HISTORY_LENGTH:]
-                if DEBUG_MODE:
+                history_list = history_record.limit_records(
+                    history_list, MAX_HISTORY_LENGTH, unified_msg_origin, self_id
+                )
+                if len(history_list) != original_length:
                     logger.info(
-                        f"[官方保存+缓存转正] ⚠️ 历史过长，已截断: {original_length} -> {MAX_HISTORY_LENGTH} 条"
-                    )
-                else:
-                    logger.info(
-                        f"[官方保存+缓存转正] 历史截断: {original_length} -> {MAX_HISTORY_LENGTH} 条（避免向量检索溢出）"
+                        f"[官方保存+缓存转正] 历史截断: {original_length} -> {len(history_list)} 条"
                     )
 
             if DEBUG_MODE:
-                logger.info(
-                    "[官方保存+缓存转正] ========== 调用底层保存方法 =========="
-                )
+                logger.info("[官方保存+缓存转正] 使用平台对话接口")
 
             # 9. 使用官方API保存
             success = await ContextManager._try_official_save(
-                cm, unified_msg_origin, curr_cid, history_list
+                cm, unified_msg_origin, curr_cid, history_list,
+                expected_revision=getattr(conversation, "revision", None),
             )
 
             if success:
-                # 计算实际转正的缓存数量
-                cache_converted = len(
-                    [
-                        m
-                        for m in cached_messages
-                        if isinstance(m, dict) and "content" in m
-                    ]
-                )
-
                 if save_kind == "poke_event":
                     logger.info("=" * 60)
                     logger.info("✅ [官方保存+戳一戳事件] 额外保存成功！")
@@ -3552,7 +3461,7 @@ class ContextManager:
                     logger.info(
                         f"  事件类型: AI戳一戳事件（额外保存，未转正缓存{cache_converted}条）"
                     )
-                    logger.info("  新增消息: 用户0条 + AI1条")
+                    logger.info(f"  新增消息: 用户{int(bool(user_message))}条 + AI{int(bool(bot_message))}条")
                     logger.info("=" * 60)
                 else:
                     logger.info("=" * 60)
@@ -3560,8 +3469,10 @@ class ContextManager:
                     logger.info(f"  对话ID: {curr_cid}")
                     logger.info(f"  总消息数: {len(history_list)}")
                     logger.info(f"  缓存转正: {cache_converted} 条")
-                    added_ai = 1 if bot_message else 0
-                    added_user = 1 if user_message else 0
+                    added_ai = 1 if bot_message is not None and bot_message != "" else 0
+                    added_user = (
+                        1 if user_message is not None and user_message != "" else 0
+                    )
                     logger.info(f"  新增消息: 用户{added_user}条 + AI{added_ai}条")
                     logger.info("=" * 60)
                 return True
@@ -3570,7 +3481,5 @@ class ContextManager:
                 return False
 
         except Exception as e:
-            logger.error(
-                f"❌❌❌ [官方保存+缓存转正] 保存过程发生严重异常: {e}", exc_info=True
-            )
+            logger.error(f"[官方保存+缓存转正] 保存失败，保留待转正消息（{type(e).__name__}）")
             return False
